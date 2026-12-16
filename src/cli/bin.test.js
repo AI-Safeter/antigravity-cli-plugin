@@ -125,6 +125,22 @@ describe('ag-plugin binary (smoke)', () => {
     expect(runBin(['list', '--nope']).code).toBe(2);
   });
 
+  it('an unknown help topic exits 2 whether asked as `--help <x>` or `help <x>`', () => {
+    for (const args of [['--help', 'bogus'], ['-h', 'bogus'], ['help', 'bogus']]) {
+      const { code, out, err } = runBin(args);
+      expect(code, args.join(' ')).toBe(2);
+      expect(out).toBe('');
+      expect(err).toContain("error: Unknown command 'bogus'.");
+    }
+    const json = runBin(['--help', 'bogus', '--json']);
+    expect(json.code).toBe(2);
+    expect(JSON.parse(json.out)).toEqual({ error: "Unknown command 'bogus'." });
+    const near = runBin(['--help', 'instal']);
+    expect(near.code).toBe(2);
+    expect(near.err).toContain("Did you mean 'ag-plugin help install'?");
+    expect(runBin(['--help', 'install']).code).toBe(0);
+  });
+
   it('without a TTY and without arguments prints help to stderr and exits 2', () => {
     const { code, out, err } = runBin([]);
     expect(code).toBe(2);
@@ -232,6 +248,47 @@ describe('main()', () => {
     const code = await main([], { stdin: { isTTY: false }, stdout: { isTTY: true }, stderr, env: {} });
     expect(code).toBe(2);
     expect(stderr.text()).toContain('Usage:');
+  });
+
+  it('emits no color codes on a TTY with FORCE_COLOR=0, TERM=dumb or NO_COLOR', async () => {
+    const deps = {
+      getRegistry: async () => [{ id: 'a', name: 'A', description: 'd', category: 'frontend' }],
+      loadCategoriesMeta: () => [{ id: 'frontend', label: 'Frontend', order: 1 }]
+    };
+    const chalk = require('chalk');
+    const saved = [chalk.level, chalk.stderr.level];
+    const detectColors = () => { chalk.level = 1; chalk.stderr.level = 1; };
+    try {
+      for (const env of [{ FORCE_COLOR: '0' }, { FORCE_COLOR: 'false' }, { TERM: 'dumb' }, { NO_COLOR: '1' }]) {
+        const stdout = capture(true);
+        const stderr = capture(true);
+        for (const argv of [['categories'], ['--help'], ['nope']]) {
+          detectColors(); // as if chalk had found a color terminal
+          await main(argv, { stdout, stderr, env, deps });
+        }
+        expect(stdout.text(), JSON.stringify(env)).toContain('frontend');
+        expect(stdout.text() + stderr.text(), JSON.stringify(env)).not.toMatch(ANSI);
+      }
+      // chalk's own "no color support" (level 0) is honored on a TTY ...
+      chalk.level = 0;
+      chalk.stderr.level = 0;
+      const plain = capture(true);
+      const plainErr = capture(true);
+      await main(['categories'], { stdout: plain, stderr: plainErr, env: {}, deps });
+      await main(['nope'], { stdout: plain, stderr: plainErr, env: {}, deps });
+      expect(plain.text() + plainErr.text()).not.toMatch(ANSI);
+      // ... detected support colors a TTY, and FORCE_COLOR=1 even a pipe.
+      detectColors();
+      const colored = capture(true);
+      await main(['categories'], { stdout: colored, stderr: capture(true), env: {}, deps });
+      expect(colored.text()).toMatch(ANSI);
+      chalk.level = 0;
+      const forced = capture(false);
+      await main(['categories'], { stdout: forced, stderr: capture(false), env: { FORCE_COLOR: '1' }, deps });
+      expect(forced.text()).toMatch(ANSI);
+    } finally {
+      [chalk.level, chalk.stderr.level] = saved;
+    }
   });
 
   it('delegates commands to the CLI runner with injected deps', async () => {

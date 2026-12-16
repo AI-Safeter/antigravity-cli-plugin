@@ -958,4 +958,17 @@ describe('human output is sanitized centrally', () => {
     expect(json.plugins[0].description).toBe(`a${OSC52}b`);
     expect(out).not.toContain(ESC);
   });
+
+  it('info --json escapes C1, DEL, line separators and bidi controls JSON.stringify leaves raw', async () => {
+    // C1 OSC 52 (clipboard write) terminated by C1 ST: no ESC, no C0 byte.
+    const c1Osc52 = '\u009d52;c;cm0gLXJmIH4K\u009c';
+    const description = `a${c1Osc52}b\u009b2J\u007f\u2028\u2029\u202e\u2066\u200f`;
+    const registry = [{ id: 'x', name: `X\u0085`, description, category: 'frontend', source: 'local' }];
+    const { code, out, json } = await cli(['info', 'x', '--json'], makeFakes({ registry }), { tty: true });
+    expect(code).toBe(0);
+    expect(json.description).toBe(description); // identical once parsed
+    expect(json.name).toBe('X\u0085');
+    expect(out).not.toMatch(/[\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069\u200e\u200f]/);
+    expect(out).toContain('a\\u009d52;c;cm0gLXJmIH4K\\u009cb\\u009b2J\\u007f\\u2028\\u2029\\u202e\\u2066\\u200f');
+  });
 });

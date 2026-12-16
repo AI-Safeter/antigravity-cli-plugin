@@ -27,14 +27,14 @@ const COMMANDS = {
     examples: ['list --category frontend', 'list --installed --json']
   },
   search: {
-    summary: 'Fuzzy-search plugins by name, id and description',
+    summary: 'Fuzzy-search plugins by name, id, description and category',
     usage: 'search <query...> [--limit <n>] [--json]',
     options: {
       limit: { type: 'string', arg: 'n', description: 'Maximum number of results (default: 20)' },
       json: JSON_OPTION
     },
     positionals: { min: 1, max: Infinity, name: 'query' },
-    examples: ['search react hooks', 'search pdf --limit 5 --json']
+    examples: ['search docker', 'search pdf --limit 5 --json']
   },
   info: {
     summary: 'Show metadata, install state and SKILL.md of a plugin',
@@ -58,10 +58,15 @@ const COMMANDS = {
     examples: ['uninstall angular', 'uninstall -p angular']
   },
   update: {
-    summary: 'Reinstall installed plugins from the local source cache',
+    summary: 'Reinstall installed plugins (fetches sources only when needed)',
+    details: [
+      'Reinstalls from the local source cache. A source is cloned when its cache is',
+      'missing, and fetched when a plugin\'s skill folder moved upstream. --sync',
+      'pulls every enabled source and rebuilds the registry first.'
+    ],
     usage: 'update [--sync] [--json]',
     options: {
-      sync: { type: 'boolean', description: 'Sync sources and rebuild the registry first' },
+      sync: { type: 'boolean', description: 'Pull every enabled source and rebuild the registry first' },
       json: JSON_OPTION
     },
     positionals: { min: 0, max: 0 },
@@ -166,10 +171,9 @@ function parseCli(argv) {
   // (`ag-plugin --json --version`).
   const args = argv[0] === '--json' && GLOBAL_FLAGS.has(argv[1]) ? argv.slice(1) : argv;
   const [first, ...rest] = args;
-  if (first === '-h' || first === '--help') {
-    const topicArg = rest.find(arg => arg !== '--json');
-    return { command: 'help', topic: topicArg && COMMANDS[topicArg] ? topicArg : null };
-  }
+  // `--help [command]` is `help [command]`: same topics, same errors (an
+  // unknown topic is a usage error, exit 2).
+  if (first === '-h' || first === '--help') return parseCli(['help', ...rest]);
   if (first === '-v' || first === '--version') return { command: 'version' };
   if (first.startsWith('-')) {
     throw new UsageError(`Unknown option '${first}'.`, {
@@ -329,6 +333,7 @@ function formatCommandHelp(command, { c } = {}) {
     '',
     spec.summary + '.'
   ];
+  if (spec.details) lines.push('', ...spec.details);
   if (command !== 'help') {
     lines.push('', bold('Options:'), table(formatOptionRows(spec.options)));
   }

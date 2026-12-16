@@ -4,8 +4,14 @@
 //   - --json: exactly one JSON document on stdout, nothing else (no colors,
 //     spinners or log lines). Progress/warnings are suppressed.
 //   - human: results on stdout, warnings/progress/errors on stderr.
-//   - NO_COLOR (non-empty) or a non-TTY stream disables colors for it;
-//     FORCE_COLOR re-enables them. Spinners only when stdout and stderr are TTYs.
+//   - Colors follow chalk's detection for each stream (supports-color: TERM,
+//     COLORTERM, CI, ...): a non-TTY stream, TERM=dumb or FORCE_COLOR=0/false
+//     disables them, and so does NO_COLOR (non-empty), which chalk 4 ignores.
+//     FORCE_COLOR=1..3/true enables them even on pipes. Spinners only when
+//     stdout and stderr are TTYs.
+//   - --json text is JSON.stringify output with the terminal-active code points
+//     JSON.stringify leaves raw (DEL, C1, U+2028/2029, bidi controls) escaped
+//     as \uXXXX: same document when parsed, inert when printed.
 //   - Everything written through print/warn/info/error/spinner passes one
 //     sanitizer (src/cli/sanitize.js) that removes every escape sequence and
 //     control character, so untrusted text can never drive the terminal, even
@@ -26,14 +32,50 @@ function noColorRequested(env) {
   return Boolean(env && env.NO_COLOR);
 }
 
-function forceColorRequested(env) {
-  return Boolean(env && env.FORCE_COLOR && env.FORCE_COLOR !== '0' && env.FORCE_COLOR !== 'false');
+// FORCE_COLOR as supports-color reads it: undefined when unset (or not a
+// number), 0 to disable, 1..3 to force that level.
+function forcedColorLevel(env) {
+  if (!env || env.FORCE_COLOR === undefined || env.FORCE_COLOR === null) return undefined;
+  const value = String(env.FORCE_COLOR);
+  if (value === '' || value === 'true') return 1;
+  if (value === 'false') return 0;
+  const level = parseInt(value, 10);
+  return Number.isNaN(level) ? undefined : Math.max(0, Math.min(level, 3));
 }
 
-function colorLevelFor(stream, env) {
+// Color level for one output stream. `detected` is chalk's level for that
+// stream (supports-color, computed from process.env when chalk loaded); `env`
+// may differ from process.env (tests), so its NO_COLOR / FORCE_COLOR / TERM
+// are applied on top. A detected 0 is honored: no `|| 1` upgrade.
+function colorLevelFor(stream, env, detected = chalk.level) {
   if (noColorRequested(env)) return 0;
-  if (forceColorRequested(env)) return chalk.level || 1;
-  return stream && stream.isTTY ? (chalk.level || 1) : 0;
+  const forced = forcedColorLevel(env);
+  if (forced === 0) return 0;
+  if (forced !== undefined) return Math.max(forced, detected || 0);
+  if (!stream || !stream.isTTY) return 0;
+  if (env && env.TERM === 'dumb') return 0;
+  return detected || 0;
+}
+
+function detectedStderrLevel() {
+  return chalk.stderr && typeof chalk.stderr.level === 'number' ? chalk.stderr.level : chalk.level;
+}
+
+// Code points JSON.stringify emits raw but a terminal acts on: DEL, C1 controls
+// (U+0080-009F, incl. single-byte CSI/OSC/ST, e.g. an OSC 52 clipboard write),
+// U+2028/2029 line/paragraph separators and bidi marks, embeddings, overrides
+// and isolates ("Trojan Source").
+// eslint-disable-next-line no-control-regex
+const JSON_UNSAFE_RE = /[\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
+
+// JSON.stringify, then escape JSON_UNSAFE_RE matches as \uXXXX. They can only
+// occur inside string literals (the structure is ASCII) and never as part of
+// an escape sequence, so the result is valid JSON that parses to the same
+// value, while no raw control or bidi character reaches the terminal.
+function stringifyJson(data, space = 2) {
+  const text = JSON.stringify(data, null, space);
+  if (text === undefined) return 'null';
+  return text.replace(JSON_UNSAFE_RE, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
 // Upstream text is untrusted: remove escape sequences and control characters
@@ -147,8 +189,8 @@ function createSpinner(stream, c, enabled) {
 }
 
 function createOutput({ json = false, stdout = process.stdout, stderr = process.stderr, env = process.env } = {}) {
-  const outLevel = json ? 0 : colorLevelFor(stdout, env);
-  const errLevel = json ? 0 : colorLevelFor(stderr, env);
+  const outLevel = json ? 0 : colorLevelFor(stdout, env, chalk.level);
+  const errLevel = json ? 0 : colorLevelFor(stderr, env, detectedStderrLevel());
   const c = createStyler(outLevel);
   const ce = createStyler(errLevel);
   const interactive = !json && Boolean(stdout.isTTY) && Boolean(stderr.isTTY);
@@ -175,9 +217,11 @@ function createOutput({ json = false, stdout = process.stdout, stderr = process.
       stderr.write(`${toStderr(`${ce.red.bold('error:')} ${msg}`)}\n`);
       if (hint) stderr.write(`${toStderr(hint)}\n`);
     },
-    // JSON.stringify escapes control characters; emitted as is.
+    // Not sanitized (the data must stay exact): JSON.stringify escapes only
+    // U+0000-001F, so stringifyJson also escapes DEL, C1, U+2028/2029 and bidi
+    // controls. No raw control character reaches stdout.
     emitJson(data) {
-      stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+      stdout.write(`${stringifyJson(data)}\n`);
     },
     spinner() {
       return createSpinner(stderr, ce, interactive);
@@ -190,6 +234,8 @@ module.exports = {
   createStyler,
   renderSafe,
   noColorRequested,
+  colorLevelFor,
+  stringifyJson,
   sanitize,
   oneLine,
   truncate,

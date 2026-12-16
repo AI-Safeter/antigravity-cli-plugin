@@ -139,6 +139,31 @@ describe('dashboard', () => {
       expectClean(ui.calls.select[0].choices);
       expect(ui.calls.select[0].choices.map(c => c.name)).toEqual(['🌐 All Categories (3)', 'Frontend (2)', 'Backend (1)']);
     });
+
+    it('shows custom-source skills under "Custom Sources" and browses that category', async () => {
+      const withCustom = [
+        ...registry,
+        { id: 'my-skills--skills--lint', name: 'lint', description: 'Team lint rules', category: 'custom', source: 'my-skills' },
+        { id: 'my-skills--skills--deploy', name: 'deploy', description: 'Team deploys', category: 'custom', source: 'my-skills' }
+      ];
+      const dash = loadDashboard({
+        categories: [
+          { id: 'frontend', label: 'Frontend & UI', order: 1 },
+          { id: 'backend', label: 'Backend & APIs', order: 2 },
+          { id: 'custom', label: 'Custom Sources', order: 98 }
+        ],
+        answers: { select: ['custom'], checkbox: [[]] }
+      });
+      await dash.screens.browseAndInstall(withCustom);
+      const categoryPicker = ui.calls.select[0].choices;
+      expect(categoryPicker.map(c => c.name)).toEqual([
+        '🌐 All Categories (5)', 'Frontend & UI (2)', 'Backend & APIs (1)', 'Custom Sources (2)'
+      ]);
+      expect(categoryPicker[3].value).toBe('custom');
+      const plugins = ui.calls.checkbox[0].choices.slice(1).map(c => c.value);
+      expect(plugins).toEqual(['my-skills--skills--lint', 'my-skills--skills--deploy']);
+      expect(ui.calls.checkbox[0].choices[0].name).toContain('all 2 in this category');
+    });
   });
 
   describe('install scope picker', () => {
@@ -235,6 +260,10 @@ describe('dashboard', () => {
         enabled: true
       });
       expectClean(ui.calls.note);
+      expect(ui.calls.note).toEqual([{
+        title: 'Sources',
+        body: 'Added source "My Skills". Its skills appear under "Custom Sources" in Browse after "Sync & Rebuild Registry".'
+      }]);
     });
   });
 });
@@ -269,6 +298,33 @@ describe('dashboard helpers', () => {
     expect(dash.validateNewSourceName(OSC52)).toBe('Name is required.');
     expect(dash.newSourceRecord({ id: ' a ', name: `N${OSC52}\nx`, url: ' https://h/x ' }))
       .toEqual({ id: 'a', name: 'N x', url: 'https://h/x', enabled: true });
+  });
+
+  it('categoryChoices lists known categories in order, then unknown ones by id', () => {
+    const registry = [
+      { id: 'a', category: 'custom' }, { id: 'b', category: 'frontend' }, { id: 'c', category: 'mystery' },
+      { id: 'd' }, { id: 'e', category: 'custom' }
+    ];
+    const meta = [
+      { id: 'custom', label: 'Custom Sources', order: 98 },
+      { id: 'frontend', label: 'Frontend', order: 1 },
+      { id: 'empty', label: 'Empty', order: 2 }
+    ];
+    expect(dash.categoryChoices(registry, meta)).toEqual([
+      { name: '🌐 All Categories (5)', value: '__all__' },
+      { name: 'Frontend (1)', value: 'frontend' },
+      { name: 'Custom Sources (2)', value: 'custom' },
+      { name: 'mystery (1)', value: 'mystery' },
+      { name: 'uncategorized (1)', value: 'uncategorized' }
+    ]);
+    expect(dash.pluginsInCategory(registry, '__all__')).toBe(registry);
+    expect(dash.pluginsInCategory(registry, 'custom').map(p => p.id)).toEqual(['a', 'e']);
+    expect(dash.pluginsInCategory(registry, 'uncategorized').map(p => p.id)).toEqual(['d']);
+  });
+
+  it('addedSourceNote points to "Custom Sources" after a sync', () => {
+    expect(dash.addedSourceNote({ name: EVIL('Team') }))
+      .toBe('Added source "Team". Its skills appear under "Custom Sources" in Browse after "Sync & Rebuild Registry".');
   });
 
   it('scopeChoices', () => {

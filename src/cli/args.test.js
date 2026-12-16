@@ -108,7 +108,12 @@ describe('parseCli', () => {
       [['sync', '--concurrency', '1.5'], /positive integer/],
       [['categories', '-x'], /Unknown option '-x'/],
       [['help', 'nope'], /Unknown command 'nope'/],
-      [['help', 'a', 'b'], /Unexpected argument/]
+      [['help', 'a', 'b'], /Unexpected argument/],
+      // `--help <topic>` behaves exactly like `help <topic>`
+      [['--help', 'bogus'], /Unknown command 'bogus'/],
+      [['-h', 'bogus'], /Unknown command 'bogus'/],
+      [['--json', '--help', 'bogus'], /Unknown command 'bogus'/],
+      [['--help', 'install', 'extra'], /Unexpected argument/]
     ];
     for (const [argv, message] of cases) {
       it(`${argv.join(' ')}`, () => {
@@ -130,6 +135,15 @@ describe('parseCli', () => {
     it('suggests the closest flag', () => {
       expect(usageError(['list', '--instaled']).details.suggestions).toEqual(['--installed']);
       expect(usageError(['install', 'a', '--globl']).details.suggestions).toEqual(['--global']);
+    });
+
+    it('reports an unknown --help topic like an unknown help topic', () => {
+      const viaFlag = usageError(['--help', 'instal']);
+      const viaCommand = usageError(['help', 'instal']);
+      expect(viaFlag.message).toBe(viaCommand.message);
+      expect(viaFlag.command).toBe('help');
+      expect(viaFlag.details).toEqual({ suggestions: ['install'] });
+      expect(viaFlag.hint).toBe("Did you mean 'ag-plugin help install'?");
     });
 
     it('records the command for per-command usage hints', () => {
@@ -161,6 +175,24 @@ describe('help text', () => {
     expect(text).toContain('Usage: ag-plugin install <id...> [-g|--global] [-p|--project] [--json]');
     expect(text).toContain('-g, --global');
     expect(text).toContain('-h, --help');
+  });
+
+  it('describes search and update accurately', () => {
+    const global = formatGlobalHelp();
+    expect(global).toMatch(/search\s+Fuzzy-search plugins by name, id, description and category/);
+    expect(global).toMatch(/update\s+Reinstall installed plugins \(fetches sources only when needed\)/);
+    expect(global).not.toContain('from the local source cache');
+    // every global help row fits an 80-column terminal
+    for (const line of global.split('\n')) expect(line.length).toBeLessThanOrEqual(80);
+
+    const search = formatCommandHelp('search');
+    expect(search).toContain('ag-plugin search docker');
+    expect(search).not.toContain('react hooks');
+
+    const update = formatCommandHelp('update');
+    expect(update).toContain('cloned when its cache is\nmissing');
+    expect(update).toContain('fetched when a plugin\'s skill folder moved upstream');
+    expect(update).toMatch(/--sync\s+Pull every enabled source and rebuild the registry first/);
   });
 });
 

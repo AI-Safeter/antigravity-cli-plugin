@@ -97,19 +97,34 @@ function scopeChoices(scopesCollide, Separator) {
   return choices;
 }
 
+const categoryOf = (plugin) => plugin.category || 'uncategorized';
+
+// Browse menu: "All", then every category that has plugins, in categories.json
+// order (e.g. "Custom Sources" for skills of user-added sources). A category
+// the registry uses but categories.json does not describe is still listed,
+// by its id and after the known ones, as `ag-plugin categories` does.
 function categoryChoices(registry, categoriesMeta) {
   const counts = {};
   registry.forEach(p => {
-    const c = p.category || 'uncategorized';
+    const c = categoryOf(p);
     counts[c] = (counts[c] || 0) + 1;
   });
+  const known = categoriesMeta.filter(c => c && c.id);
+  const knownIds = new Set(known.map(c => c.id));
+  const unknown = Object.keys(counts).filter(id => !knownIds.has(id)).map(id => ({ id }));
   return [
     { name: `🌐 All Categories (${registry.length})`, value: '__all__' },
-    ...categoriesMeta
+    ...known
       .filter(c => counts[c.id])
       .sort((a, b) => (a.order || 99) - (b.order || 99))
+      .concat(unknown)
       .map(c => ({ name: `${safe(c.label || c.id)} (${counts[c.id]})`, value: c.id }))
   ];
+}
+
+// Plugins of one category choice ('__all__': every plugin).
+function pluginsInCategory(registry, categoryId) {
+  return categoryId === '__all__' ? registry : registry.filter(p => categoryOf(p) === categoryId);
 }
 
 function pluginChoice(p, installedSet) {
@@ -206,6 +221,13 @@ function newSourceRecord({ id, name, url }) {
   return { id: id.trim(), name: safe(name), url: url.trim(), enabled: true };
 }
 
+// Note shown once a custom source is saved. generateRegistry indexes skills of
+// non-builtin sources under the `custom` category ("Custom Sources").
+function addedSourceNote(record) {
+  return `Added source "${safe(record.name)}". Its skills appear under "Custom Sources" ` +
+    `in Browse after "Sync & Rebuild Registry".`;
+}
+
 // ---------------------------------------------------------------------------
 // Dashboard screens
 
@@ -264,9 +286,7 @@ async function browseAndInstall(registry) {
       if (isInquirerCancel(err)) return;
       throw err;
     }
-    if (categoryChoice !== '__all__') {
-      filteredRegistry = registry.filter(p => p.category === categoryChoice);
-    }
+    filteredRegistry = pluginsInCategory(registry, categoryChoice);
   }
 
   // Single checkbox: "Install all" sentinel sits at the top, individual
@@ -397,7 +417,7 @@ async function updateAllInstalled(registry, installedState) {
 
   const total = installedState.global.length + installedState.local.length;
   const confirmed = await confirm({
-    message: `Reinstall ${V2_CYAN(total)} installed plugins from the local source cache?`
+    message: `Reinstall ${V2_CYAN(total)} installed plugins? (sources are fetched only when needed)`
   });
   if (!confirmed || isCancel(confirmed)) return;
 
@@ -621,7 +641,7 @@ async function manageSources() {
       const record = newSourceRecord({ id, name, url });
       sources.push(record);
       await saveSources(sources);
-      note(`Added source "${record.name}". Run 'Sync & Rebuild Registry' to index it.`, 'Sources');
+      note(addedSourceNote(record), 'Sources');
       await pressEnter('Press Enter to continue');
     }
 
@@ -807,6 +827,8 @@ module.exports = {
   validateNewSourceName,
   validateNewSourceUrl,
   newSourceRecord,
+  addedSourceNote,
+  pluginsInCategory,
   normalizeInstalledState,
   PROJECT_SCOPE_UNAVAILABLE
 };
