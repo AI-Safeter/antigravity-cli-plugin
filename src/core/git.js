@@ -3,6 +3,8 @@
 // from user-editable sources.json can't be interpreted as shell syntax.
 
 const { spawn, spawnSync } = require('child_process');
+const os = require('os');
+const path = require('path');
 
 const IS_WINDOWS = process.platform === 'win32';
 
@@ -57,20 +59,25 @@ function withoutRepoVars(base) {
   return env;
 }
 
-// Whether git config (system/global, incl. includes) sets core.sshCommand.
-// GIT_SSH_COMMAND beats core.sshCommand, so injecting BatchMode over it would
-// drop the user's per-key ssh setup or Git for Windows' "external OpenSSH"
-// choice. Asked once per process; a failing query counts as "not set".
+// Whether git config sets core.sshCommand for the clones and fetches
+// ag-plugin runs: system, global (incl. includes) and GIT_CONFIG_* env
+// config, but not the local config of a repository the user happens to run
+// ag-plugin in (those clones run outside it). GIT_DIR pointing at a path that
+// does not exist gives exactly that view. GIT_SSH_COMMAND beats
+// core.sshCommand, so injecting BatchMode over it would drop the user's
+// per-key ssh setup or Git for Windows' "external OpenSSH" choice. Asked
+// once per process; a failing query counts as "not set".
 let sshConfigCache = null;
 
 function sshCommandConfigured() {
   if (sshConfigCache === null) {
     let configured = false;
     try {
+      const noRepo = path.join(os.tmpdir(), `ag-plugin-no-repo-${process.pid}-${Date.now()}`);
       const res = spawnSync('git', ['config', '--get', 'core.sshCommand'], {
         stdio: ['ignore', 'pipe', 'ignore'],
         encoding: 'utf8',
-        env: withoutRepoVars(process.env),
+        env: { ...withoutRepoVars(process.env), GIT_DIR: noRepo },
         timeout: 10000,
         windowsHide: true
       });

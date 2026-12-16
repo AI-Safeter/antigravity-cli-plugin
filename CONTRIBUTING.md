@@ -167,7 +167,13 @@ npm run registry
 
 This needs network access: it clones any enabled source that is not yet in the cache (`~/.antigravity/cache/sources/`, or `$AG_PLUGIN_HOME/cache/sources/`) and refuses to write the shipped registry while an enabled source's cache is missing or empty, so a partial catalog is never committed. To pull the latest upstream content before regenerating, run `node src/ag-plugin-v2.js sync` first.
 
-The shipped registry is always built from the repository's `sources.json`, so your own `~/.antigravity/sources.json` (custom sources, sources you disabled) does not affect it. Only the cache location follows `AG_PLUGIN_HOME`.
+The shipped registry is always built from the repository's `sources.json`, so your own custom sources never end up in it. Its content does come from the source caches, though, and `ag-plugin sync` only pulls the sources enabled in your own `sources.json`: a builtin source you disabled locally would be built from a stale cache. For a registry you intend to commit, use a dedicated home, where every builtin source is enabled:
+
+```bash
+export AG_PLUGIN_HOME="$HOME/.antigravity-dev"
+node src/ag-plugin-v2.js sync
+npm run registry
+```
 
 The output is ordered deterministically, so an unchanged catalog produces no diff. Review the diff of `registry.json` before committing.
 

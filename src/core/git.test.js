@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const gitModule = require('./git');
 const { runGit, runGitAsync, nonInteractiveEnv, stripControlChars, resetSshConfigCache, MAX_TIMEOUT_MS } = gitModule;
 
@@ -295,6 +295,19 @@ describe('git', () => {
       fs.writeFileSync(inner, '[core]\n\tsshCommand = C:/Windows/System32/OpenSSH/ssh.exe\n');
       setGitConfig(`[include]\n\tpath = ${inner.split(path.sep).join('/')}\n`);
       expect(nonInteractiveEnv({}, base)).not.toHaveProperty('GIT_SSH_COMMAND');
+    });
+
+    it("ignores the local config of a repository ag-plugin runs in", () => {
+      setGitConfig('');
+      const repo = path.join(tmp, `ssh-local-repo-${Math.random().toString(16).slice(2)}`);
+      fs.mkdirSync(repo, { recursive: true });
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      execFileSync('git', ['config', 'core.sshCommand', 'ssh -i repo-local-key'], { cwd: repo });
+      const script = `process.stdout.write(String(require(${JSON.stringify(require.resolve('./git'))}).sshCommandConfigured()))`;
+      const run = () => execFileSync(process.execPath, ['-e', script], { cwd: repo, env: process.env }).toString();
+      expect(run()).toBe('false');
+      fs.appendFileSync(process.env.GIT_CONFIG_GLOBAL, '[core]\n\tsshCommand = ssh -i global-key\n');
+      expect(run()).toBe('true');
     });
 
     it('asks git config once per process', () => {
