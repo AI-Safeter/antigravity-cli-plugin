@@ -70,9 +70,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   YAML frontmatter.
 - Duplicate registry ids are rejected.
 - Search input accepts Unicode text (for example Korean).
-- Category assignments that pointed at skills moved upstream are re-pointed to
-  their new locations.
-- A duplicate registry entry was removed.
+- 82 category assignments pointed at skills that had moved or been removed
+  upstream, so rebuilding the registry silently dropped them. They are
+  re-pointed to the new locations (or removed when the skill is gone); the
+  registry now has 306 skills and every assignment resolves.
+- Cursor rules whose frontmatter is not strict YAML (for example an unquoted
+  `globs: **/*`) kept a placeholder description; frontmatter parsing now falls
+  back to per-key parsing, so all of them show their real description.
+- A duplicate registry entry (`awesome-cursorrules--vercel-deployment`) was
+  removed.
+- `npm run new-skill` created skills that never reached the registry (no
+  category assignment) and cloned every remote source to do so.
 
 ## [3.3.1] - 2026-05-21
 
