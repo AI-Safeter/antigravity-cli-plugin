@@ -16,8 +16,16 @@ const ANSI_REGEX = new RegExp(
 );
 
 // OSC / DCS / SOS / PM / APC strings carry arbitrary payloads (window titles,
-// hyperlinks, clipboard writes). Remove them whole, payload included.
-const STRING_SEQUENCE_REGEX = /(?:\u001B[\]PX^_]|[\u0090\u0098\u009D\u009E\u009F])[\s\S]*?(?:\u0007|\u001B\\|\u009C)/g;
+// hyperlinks, clipboard writes). Remove them whole, payload included. Like a
+// terminal, the payload ends at BEL, ST (ESC \ or U+009C), at any other ESC
+// (which aborts the string and starts a new sequence) or at the end of the
+// text. The payload class cannot contain a terminator, so each opener is
+// scanned once and there is no backtracking: linear time on hostile input.
+const STRING_SEQUENCE_REGEX = /(?:\u001B[\]PX^_]|[\u0090\u0098\u009D\u009E\u009F])[^\u0007\u001B\u009C]*(?:\u0007|\u001B\\|\u009C|(?=\u001B)|$)/g;
+
+// Untrusted text is cut to a bounded length before it is sanitized or
+// measured, so one enormous field cannot stall a render.
+const MAX_SINGLE_LINE_INPUT = 2000;
 
 // Bidirectional overrides/isolates can visually reorder text ("Trojan Source").
 const BIDI_CONTROL_REGEX = /[‪-‮⁦-⁩]/g;
@@ -209,14 +217,17 @@ function dropLastGrapheme(str) {
   return clusters.join('');
 }
 
-// Break a word wider than `width` into pieces of at most `width` cells.
-function hardBreak(word, width) {
+// Break a word into pieces of at most `firstWidth` cells for the first piece
+// and `width` cells for the rest. A single grapheme wider than the limit
+// (a wide character on a 1-cell line) still gets a piece of its own.
+function hardBreak(word, firstWidth, width = firstWidth) {
   const pieces = [];
   let current = '';
   let used = 0;
   for (const cluster of splitGraphemes(word)) {
     const w = graphemeWidth(cluster);
-    if (used + w > width && current !== '') {
+    const limit = pieces.length === 0 ? firstWidth : width;
+    if (used + w > limit && current !== '') {
       pieces.push(current);
       current = '';
       used = 0;
@@ -238,9 +249,11 @@ function wrapParagraph(line, width) {
   for (const token of tokens) {
     if (/^\s/.test(token)) {
       if (current === '' && out.length === 0) {
-        // Leading indentation of the paragraph is preserved (bounded).
-        current = token.slice(0, Math.max(0, width - 1));
-        currentWidth = stringWidth(current);
+        // Leading indentation of the paragraph is preserved, bounded by
+        // width (not length: U+3000 and friends are two cells wide).
+        const indent = takeWidth(token, Math.max(0, width - 1));
+        current = indent.text;
+        currentWidth = indent.width;
       } else if (current !== '') {
         pendingSpace = token;
       }
@@ -267,7 +280,16 @@ function wrapParagraph(line, width) {
       current += token;
       currentWidth += wordWidth;
     } else {
-      const pieces = hardBreak(token, Math.max(1, width - currentWidth));
+      // Only indentation can be left on the line here. Keep it when the
+      // word's first character fits after it; otherwise drop it, so a wide
+      // character never pushes the line past `width`.
+      let room = width - currentWidth;
+      if (currentWidth > 0 && graphemeWidth(splitGraphemes(token)[0]) > room) {
+        current = '';
+        currentWidth = 0;
+        room = width;
+      }
+      const pieces = hardBreak(token, Math.max(1, room), width);
       const prefix = current;
       current = '';
       currentWidth = 0;
@@ -336,6 +358,9 @@ function getVisualRowCount(text, termWidth) {
 // before it is written to the terminal: escape sequences are removed whole,
 // remaining C0/C1 control characters and bidi overrides are dropped, CR/CRLF
 // become LF and tabs become two spaces. Newlines are preserved.
+//
+// Linear in the input length; callers bound the length of untrusted text
+// with clampLength() first (toSingleLine does so itself).
 function sanitizeTerminalInput(text) {
   if (typeof text !== 'string') return text;
   return text
@@ -347,11 +372,22 @@ function sanitizeTerminalInput(text) {
     .replace(BIDI_CONTROL_REGEX, '');
 }
 
+// First `max` UTF-16 units of `text`, without splitting a surrogate pair.
+function clampLength(text, max) {
+  if (typeof text !== 'string' || !(text.length > max)) return text;
+  let end = Math.max(0, Math.floor(max));
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xD800 && last <= 0xDBFF) end--;
+  return text.slice(0, end);
+}
+
 // sanitizeTerminalInput, then collapse all whitespace (incl. newlines) so the
-// text is safe to print on a single row.
+// text is safe to print on a single row. Input is clamped to
+// MAX_SINGLE_LINE_INPUT first: no row is wider than that, and it keeps the
+// cost of sanitizing hostile names/descriptions bounded.
 function toSingleLine(text) {
   if (typeof text !== 'string') return '';
-  return sanitizeTerminalInput(text).replace(/\s+/g, ' ').trim();
+  return sanitizeTerminalInput(clampLength(text, MAX_SINGLE_LINE_INPUT)).replace(/\s+/g, ' ').trim();
 }
 
 // Filter a keypress `str` (one character, or a pasted chunk) down to the
@@ -380,5 +416,7 @@ module.exports = {
   getVisualRowCount,
   sanitizeTerminalInput,
   sanitizeQueryInput,
-  toSingleLine
+  toSingleLine,
+  clampLength,
+  MAX_SINGLE_LINE_INPUT
 };

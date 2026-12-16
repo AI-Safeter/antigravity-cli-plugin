@@ -1,5 +1,4 @@
 const chalk = require('chalk');
-const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const readline = require('readline');
@@ -10,8 +9,7 @@ const {
   loadCategoryLabels,
   toLabelMap,
   getCategoryLabel,
-  buildFuse,
-  searchRegistry
+  createSearcher
 } = require('../core/search');
 const {
   stringWidth,
@@ -23,7 +21,8 @@ const {
   getVisualRowCount,
   sanitizeTerminalInput,
   sanitizeQueryInput,
-  toSingleLine
+  toSingleLine,
+  clampLength
 } = require('./text');
 
 const V2_CYAN = chalk.hex('#22D3EE');
@@ -35,14 +34,30 @@ const HIDE_CURSOR = `${CSI}?25l`;
 const SHOW_CURSOR = `${CSI}?25h`;
 const CLEAR_SCREEN = `${CSI}1;1H${CSI}0J`; // cursor home + clear down (what console.clear does)
 
-const ITEM_HEIGHT = 3; // name row, description row, spacer
-const MIN_PAGE_SIZE = 3;
 const MAX_PAGE_SIZE = 8;
 const DEFAULT_PAGE_SIZE = 5;
-// Rows around the list: title, search box (3), spacer, "more above",
-// "more below", blank, footer (≤2), plus one row of slack for the cursor line.
-const DEFAULT_CHROME_ROWS = 11;
+// Layouts, from roomiest to tightest (see computeLayout / render):
+//   full     title, search box (3), spacer, "more above", items of 3 rows
+//            (name, description, spacer), "more below", spacer, footer (1-2+)
+//   compact  title, search box (3), "more above", items of 2 rows,
+//            "more below", one footer line
+//   minimal  one query line, items of 1 row, one footer line (rows >= 6)
+const FULL_CHROME_ROWS = 8; // plus the footer lines
+const COMPACT_CHROME_ROWS = 7;
+const MIN_ITEMS_PER_PAGE = 3;
+const MIN_ROWS_FOR_MINIMAL_FOOTER = 6;
 const DETAIL_MAX_LINES = 60;
+// Enough to read something; also exactly what an 80x24 terminal leaves with
+// the largest action picker, so the whole detail screen fits there.
+const DETAIL_MIN_LINES = 7;
+// Rows of the detail screen besides the body: title border, 6 fields,
+// section border, "more lines" hint, closing border.
+const DETAIL_CHROME_ROWS = 10;
+// Untrusted SKILL.md bodies are cut before sanitizing and rendering.
+const MAX_PREVIEW_BODY = 200 * 1024;
+const MAX_PREVIEW_DESCRIPTION = 20000;
+const MAX_QUERY_LENGTH = 200;
+const NAVIGATION_KEYS = new Set(['up', 'down', 'pageup', 'pagedown', 'home', 'end']);
 // Category labels are shown on description rows only when the row is wide
 // enough that the description keeps most of its room (consistent per screen).
 const MIN_ROW_WIDTH_FOR_CATEGORY = 60;
@@ -58,15 +73,39 @@ const FOOTER_KEYS = [
   ['Esc', 'back']
 ];
 
+// One-line footer for short terminals, most important first.
+const COMPACT_FOOTER_KEYS = [
+  ['Space', 'toggle'],
+  ['Enter', 'details'],
+  ['Tab', 'install'],
+  ['Esc', 'back'],
+  ['↑↓', 'move'],
+  ['Ctrl+U', 'clear']
+];
+
 // ---------------------------------------------------------------------------
 // Pure helpers (exported for tests)
 // ---------------------------------------------------------------------------
 
-// Items per page for a terminal `rows` tall, leaving room for the chrome.
-function computePageSize(rows, chromeRows = DEFAULT_CHROME_ROWS) {
-  if (!Number.isFinite(rows) || rows <= 0) return DEFAULT_PAGE_SIZE;
-  const fit = Math.floor((rows - chromeRows) / ITEM_HEIGHT);
-  return Math.min(MAX_PAGE_SIZE, Math.max(MIN_PAGE_SIZE, fit));
+// Layout for a terminal `rows` tall whose full footer takes `footerLines`
+// rows: the roomiest one that shows at least MIN_ITEMS_PER_PAGE items, else
+// one query line plus as many one-row items as fit. The frame never has more
+// lines than `rows` (unknown height: full layout, DEFAULT_PAGE_SIZE items).
+function computeLayout(rows, footerLines = 2) {
+  if (!Number.isFinite(rows) || rows <= 0) {
+    return { kind: 'full', pageSize: DEFAULT_PAGE_SIZE, itemRows: 3, footer: true };
+  }
+  const r = Math.floor(rows);
+  const full = Math.floor((r - FULL_CHROME_ROWS - footerLines) / 3);
+  if (full >= MIN_ITEMS_PER_PAGE) {
+    return { kind: 'full', pageSize: Math.min(MAX_PAGE_SIZE, full), itemRows: 3, footer: true };
+  }
+  const compact = Math.floor((r - COMPACT_CHROME_ROWS) / 2);
+  if (compact >= MIN_ITEMS_PER_PAGE) {
+    return { kind: 'compact', pageSize: Math.min(MAX_PAGE_SIZE, compact), itemRows: 2, footer: true };
+  }
+  const footer = r >= MIN_ROWS_FOR_MINIMAL_FOOTER;
+  return { kind: 'minimal', pageSize: Math.max(0, r - 1 - (footer ? 1 : 0)), itemRows: 1, footer };
 }
 
 // Visible slice [start, end) keeping the cursor roughly centred.
@@ -102,6 +141,21 @@ function packFooter(keys, width) {
     chalk.dim(items.map(([k, a]) => `${chalk.bold(k)} ${a}`).join(sep)),
     width
   ));
+}
+
+// As many "Key action" hints as fit on one line of `width` cells, in order.
+function footerLine(keys, width) {
+  const sep = ' • ';
+  const fitted = [];
+  let used = 0;
+  for (const [k, a] of keys) {
+    const w = stringWidth(`${k} ${a}`) + (fitted.length ? sep.length : 0);
+    if (used + w > width) break;
+    fitted.push([k, a]);
+    used += w;
+  }
+  if (fitted.length === 0) return '';
+  return chalk.dim(fitted.map(([k, a]) => `${chalk.bold(k)} ${a}`).join(sep));
 }
 
 // Inline markdown on one already-wrapped line: `code` and **bold**.
@@ -199,12 +253,30 @@ function renderMarkdownLines(body, width) {
   return out;
 }
 
+// Body lines that fit on a `rows`-tall terminal under the detail header,
+// leaving `reservedRows` for what follows (the action picker). Never fewer
+// than DETAIL_MIN_LINES, never more than DETAIL_MAX_LINES.
+function detailBodyLines(rows, reservedRows = 0) {
+  if (!Number.isFinite(rows) || rows <= 0) return DETAIL_MAX_LINES;
+  const fit = Math.floor(rows) - DETAIL_CHROME_ROWS - Math.max(0, reservedRows | 0);
+  return Math.min(DETAIL_MAX_LINES, Math.max(DETAIL_MIN_LINES, fit));
+}
+
+// `━━ LABEL ━━━━…` border, `width` cells wide.
+function labelledBorder(label, width) {
+  const text = truncate(label, Math.max(1, width - 4));
+  return V2_VIOLET('━━ ') + V2_CYAN.bold(text) + V2_VIOLET(' ' + '━'.repeat(Math.max(0, width - 4 - stringWidth(text))));
+}
+
 // Full detail screen for one plugin, as lines (each fits `termWidth`).
+// The body is capped to opts.maxLines, else to what fits in opts.rows with
+// opts.reservedRows left free (see detailBodyLines), with a "… N more lines"
+// hint, so the header is still on screen when the action picker appears.
 function buildDetailLines(plugin, opts = {}) {
   const termWidth = opts.termWidth || 80;
   const boxWidth = Math.max(20, Math.min(80, termWidth - 4));
   const border = V2_VIOLET('━'.repeat(boxWidth));
-  const maxLines = opts.maxLines || DETAIL_MAX_LINES;
+  const maxLines = Math.max(1, opts.maxLines || detailBodyLines(opts.rows, opts.reservedRows));
   const valueWidth = boxWidth - 14;
   const field = (label, value) => ` ${chalk.bold(padEnd(label + ':', 12))} ${value}`;
 
@@ -216,47 +288,54 @@ function buildDetailLines(plugin, opts = {}) {
   else if (opts.isSelected) status = V2_CYAN('Selected for install');
 
   const lines = [
-    '',
-    border,
-    ` ${V2_CYAN.bold('PLUGIN DETAILED VIEW')}`,
-    border,
+    labelledBorder('PLUGIN DETAILED VIEW', boxWidth),
     field('Name', truncate(toSingleLine(p.name || p.id || ''), valueWidth)),
     field('ID', truncate(toSingleLine(p.id || ''), valueWidth)),
     field('Category', categoryLabel ? truncate(categoryLabel, valueWidth) : chalk.gray('—')),
     field('Source', truncate(source === 'local' ? 'local (bundled)' : source, valueWidth)),
     field('Repository', p.repository ? truncate(toSingleLine(p.repository), valueWidth) : chalk.gray('—')),
-    field('Status', status),
-    border
+    field('Status', status)
   ];
 
   const contentWidth = boxWidth - 4;
-  const body = typeof opts.body === 'string' ? sanitizeTerminalInput(opts.body).trim() : '';
-  if (body) {
-    lines.push(` ${chalk.bold('SKILL.md')}`);
-    const rendered = renderMarkdownLines(body, contentWidth);
-    const shown = rendered.length > maxLines ? rendered.slice(0, maxLines) : rendered;
+  // Up to `budget` lines, then one `… N more lines · <hint>` line; a path
+  // in the hint keeps its end (the file name) when it has to be shortened.
+  const pushCapped = (rendered, budget, hint) => {
+    const shown = rendered.length > budget ? rendered.slice(0, Math.max(1, budget)) : rendered;
     for (const l of shown) lines.push(l === '' ? '' : '  ' + l);
     if (rendered.length > shown.length) {
       const more = rendered.length - shown.length;
-      lines.push('');
-      lines.push('  ' + chalk.dim(`… ${more} more line${more === 1 ? '' : 's'}`));
-      if (opts.skillPath) {
-        const label = 'Full text: ';
-        const shownPath = truncateStart(toSingleLine(opts.skillPath), Math.max(1, contentWidth - label.length));
-        lines.push('  ' + chalk.dim(label + shownPath));
-      } else {
-        lines.push('  ' + chalk.dim('The full SKILL.md is available after install.'));
+      let text = `… ${more} more line${more === 1 ? '' : 's'}`;
+      if (hint) {
+        const room = contentWidth - stringWidth(text) - 3 - stringWidth(hint.label);
+        if (!hint.path) text += ' · ' + hint.label;
+        else if (room >= 8) text += ' · ' + hint.label + truncateStart(hint.path, room);
       }
+      lines.push('  ' + chalk.dim(truncate(text, contentWidth)));
     }
+  };
+
+  const body = typeof opts.body === 'string'
+    ? sanitizeTerminalInput(clampLength(opts.body, MAX_PREVIEW_BODY)).trim()
+    : '';
+  if (body) {
+    lines.push(labelledBorder('SKILL.md', boxWidth));
+    const hint = opts.skillPath
+      ? { label: 'full text: ', path: toSingleLine(opts.skillPath) }
+      : { label: 'full SKILL.md after install' };
+    pushCapped(renderMarkdownLines(body, contentWidth), maxLines, hint);
   } else {
-    lines.push(` ${chalk.bold('Description:')}`);
-    const desc = sanitizeTerminalInput(p.description || '').trim() || 'No description provided.';
-    for (const l of wrapText(desc, contentWidth)) lines.push(l === '' ? '' : '  ' + chalk.gray(l));
-    if (source !== 'local') {
+    lines.push(labelledBorder('DESCRIPTION', boxWidth));
+    const desc = sanitizeTerminalInput(clampLength(p.description || '', MAX_PREVIEW_DESCRIPTION)).trim() ||
+      'No description provided.';
+    const syncHint = source !== 'local'
+      ? wrapText('Full SKILL.md preview appears once this source is synced (Manage Skill Sources → Sync).', contentWidth)
+      : [];
+    const descBudget = Math.max(1, maxLines - (syncHint.length ? syncHint.length + 1 : 0));
+    pushCapped(wrapText(desc, contentWidth).map((l) => (l === '' ? '' : chalk.gray(l))), descBudget, null);
+    if (syncHint.length) {
       lines.push('');
-      for (const l of wrapText('Full SKILL.md preview appears once this source is synced (Manage Skill Sources → Sync).', contentWidth)) {
-        lines.push('  ' + chalk.dim(l));
-      }
+      for (const l of syncHint) lines.push('  ' + chalk.dim(l));
     }
   }
   lines.push(border);
@@ -303,7 +382,7 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
 
   return new Promise((resolve, reject) => {
     const selectedIds = new Set();
-    const fuse = buildFuse(items, labels);
+    const searcher = createSearcher(items, { categoryLabels: labels });
     const wasRaw = Boolean(input.isRaw);
 
     let query = '';
@@ -315,6 +394,15 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
     // keyboard); 'closed' after resolve/reject. One keypress listener is
     // attached for the whole lifetime, so none can ever be duplicated.
     let mode = 'list';
+    // Keypresses are queued and handled together on the next turn of the
+    // event loop. readline emits a paste (or an IME commit) as one keypress
+    // per character within a single tick, so a batch with printable keys is
+    // text: its spaces and line breaks never toggle or open anything, and the
+    // whole burst costs one search and one render.
+    let queue = [];
+    let drainHandle = null;
+    // Sanitized name / description / category label per plugin.
+    const displayCache = new Map();
 
     const write = (s) => output.write(s);
     const setRaw = (on) => {
@@ -344,6 +432,11 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
     function finish(err, value, { clearScreen = false } = {}) {
       if (mode === 'closed') return;
       mode = 'closed';
+      queue = [];
+      if (drainHandle) {
+        clearImmediate(drainHandle);
+        drainHandle = null;
+      }
       process.removeListener('exit', onExit);
       input.removeListener('keypress', onKeypress);
       if (typeof output.removeListener === 'function') output.removeListener('resize', onResize);
@@ -356,7 +449,7 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
     }
 
     function updateResults() {
-      results = searchRegistry(fuse, items, query);
+      results = searcher.search(query);
       cursor = 0; // best match first whenever the query changes
     }
 
@@ -367,7 +460,21 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
       return true;
     }
 
-    function renderItem(lines, p, isHovered, boxWidth) {
+    function display(p) {
+      let d = displayCache.get(p);
+      if (!d) {
+        d = {
+          name: toSingleLine(p.name || p.id),
+          desc: toSingleLine(p.description || ''),
+          label: truncate(toSingleLine(getCategoryLabel(p, labels)), MAX_CATEGORY_WIDTH)
+        };
+        displayCache.set(p, d);
+      }
+      return d;
+    }
+
+    // Status marker and styled name of one item.
+    function itemHead(p, isHovered, nameWidth) {
       const isInstalled = installed.has(p.id);
       const isSelected = selectedIds.has(p.id);
 
@@ -376,7 +483,7 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
       else if (isSelected) prefix = V2_CYAN('●');
 
       const tag = isInstalled ? ' installed' : '';
-      const name = truncate(toSingleLine(p.name || p.id), Math.max(1, boxWidth - 6 - tag.length));
+      const name = truncate(display(p).name, Math.max(1, nameWidth - tag.length));
       let nameStr;
       if (isHovered) nameStr = isSelected ? chalk.bold.hex('#22D3EE')(name) : chalk.bold.white(name);
       else if (isInstalled) nameStr = chalk.gray(name);
@@ -384,11 +491,23 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
       else nameStr = chalk.white(name);
 
       const hoverMarker = isHovered ? V2_VIOLET('❯ ') : '  ';
-      lines.push(`  ${hoverMarker}${prefix} ${nameStr}${tag ? chalk.dim(tag) : ''}`);
+      return { text: `${hoverMarker}${prefix} ${nameStr}${tag ? chalk.dim(tag) : ''}`, width: 4 + stringWidth(name) + tag.length };
+    }
 
+    // One item as `itemRows` lines: 3 = name, description, spacer; 2 = name,
+    // description; 1 = name and as much description as fits.
+    function renderItem(lines, p, isHovered, boxWidth, itemRows) {
+      const { desc, label } = display(p);
+      if (itemRows === 1) {
+        const head = itemHead(p, isHovered, Math.max(1, boxWidth - 6));
+        const room = boxWidth - 2 - head.width - 2;
+        const tail = desc && room >= 8 ? '  ' + chalk.gray(truncate(desc, room)) : '';
+        lines.push(`  ${head.text}${tail}`);
+        return;
+      }
+
+      lines.push(`  ${itemHead(p, isHovered, Math.max(1, boxWidth - 6)).text}`);
       const descBudget = Math.max(1, boxWidth - 6);
-      const desc = toSingleLine(p.description || '');
-      const label = truncate(toSingleLine(getCategoryLabel(p, labels)), MAX_CATEGORY_WIDTH);
       const labelWidth = stringWidth(label);
       if (label && descBudget >= MIN_ROW_WIDTH_FOR_CATEGORY) {
         const shortDesc = truncate(desc, descBudget - labelWidth - 2);
@@ -397,7 +516,7 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
       } else {
         lines.push(`      ${chalk.gray(truncate(desc, descBudget))}`);
       }
-      lines.push('');
+      if (itemRows === 3) lines.push('');
     }
 
     function render() {
@@ -405,44 +524,66 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
       const termWidth = output.columns || 80;
       const boxWidth = Math.max(20, Math.min(100, termWidth - 4));
 
-      const footer = packFooter(FOOTER_KEYS, boxWidth - 2).map((l) => `  ${l}`);
-      pageSize = computePageSize(output.rows, DEFAULT_CHROME_ROWS - 2 + footer.length);
+      const fullFooter = packFooter(FOOTER_KEYS, boxWidth - 2);
+      const layout = computeLayout(output.rows, fullFooter.length);
+      pageSize = layout.pageSize;
       const lines = [];
-
       const count = results.length;
-      const title = `  ${V2_VIOLET('◆')}  ${chalk.white.bold('Discover plugins')}`;
-      const counts = chalk.dim(` (${selectedIds.size} selected / ${count} results)`);
-      lines.push(stringWidth(title + counts) <= boxWidth ? title + counts : truncate(title + chalk.dim(` (${selectedIds.size}/${count})`), boxWidth));
+      if (cursor >= count) cursor = Math.max(0, count - 1);
+      const { start, end } = pageSize > 0 ? computeWindow(cursor, count, pageSize) : { start: 0, end: 0 };
+      const placeholder = 'Search…';
 
-      // Search box: `  │ ⌕ <query><pad>│`, exactly as wide as its borders.
-      const inner = boxWidth - 4;
-      const textArea = Math.max(1, inner - 4);
-      const shownQuery = truncateStart(query, textArea);
-      const searchContent = query ? V2_CYAN(shownQuery) : chalk.gray(truncate('Search…', textArea));
-      const pad = Math.max(0, inner - 3 - stringWidth(query ? shownQuery : truncate('Search…', textArea)));
-      lines.push(V2_VIOLET(`  ╭${'─'.repeat(inner)}╮`));
-      lines.push(`  ${V2_VIOLET('│')} ⌕ ${searchContent}${' '.repeat(pad)}${V2_VIOLET('│')}`);
-      lines.push(V2_VIOLET(`  ╰${'─'.repeat(inner)}╯`));
-      lines.push('');
-
-      if (count === 0) {
-        lines.push('');
-        lines.push(`     ${chalk.yellow('No matching plugins found.')}`);
-        for (let i = 1; i < pageSize * ITEM_HEIGHT; i++) lines.push('');
-        lines.push('');
+      if (layout.kind === 'minimal') {
+        // `◆ ⌕ query            2 sel · 3/15`
+        const status = count ? `${selectedIds.size} sel · ${cursor + 1}/${count}` : `${selectedIds.size} sel · 0`;
+        const statusText = stringWidth(status) + 2 <= boxWidth - 6 ? status : '';
+        const room = Math.max(1, boxWidth - 4 - (statusText ? stringWidth(statusText) + 2 : 0));
+        const shown = query ? truncateStart(query, room) : truncate(placeholder, room);
+        const pad = Math.max(0, room - stringWidth(shown));
+        lines.push(`${V2_VIOLET('◆')} ⌕ ${query ? V2_CYAN(shown) : chalk.gray(shown)}${' '.repeat(pad)}${statusText ? '  ' + chalk.dim(statusText) : ''}`);
+        if (count === 0 && pageSize > 0) lines.push(`  ${chalk.yellow(truncate('No matching plugins found.', boxWidth - 2))}`);
+        for (let i = start; i < end; i++) renderItem(lines, results[i], i === cursor, boxWidth, 1);
+        while (lines.length < 1 + pageSize) lines.push('');
+        if (layout.footer) lines.push(`  ${footerLine(COMPACT_FOOTER_KEYS, boxWidth - 2)}`);
       } else {
-        if (cursor >= count) cursor = count - 1;
-        const { start, end } = computeWindow(cursor, count, pageSize);
-        lines.push(start > 0 ? `   ${chalk.gray('↑ more above')}` : '');
-        for (let i = start; i < end; i++) renderItem(lines, results[i], i === cursor, boxWidth);
-        for (let i = end - start; i < pageSize; i++) lines.push('', '', '');
-        lines.push(end < count ? `   ${chalk.gray('↓ more below')}` : '');
+        const title = `  ${V2_VIOLET('◆')}  ${chalk.white.bold('Discover plugins')}`;
+        const counts = chalk.dim(` (${selectedIds.size} selected / ${count} results)`);
+        lines.push(stringWidth(title + counts) <= boxWidth ? title + counts : truncate(title + chalk.dim(` (${selectedIds.size}/${count})`), boxWidth));
+
+        // Search box: `  │ ⌕ <query><pad>│`, exactly as wide as its borders.
+        const inner = boxWidth - 4;
+        const textArea = Math.max(1, inner - 4);
+        const shownQuery = query ? truncateStart(query, textArea) : truncate(placeholder, textArea);
+        const searchContent = query ? V2_CYAN(shownQuery) : chalk.gray(shownQuery);
+        const pad = Math.max(0, inner - 3 - stringWidth(shownQuery));
+        lines.push(V2_VIOLET(`  ╭${'─'.repeat(inner)}╮`));
+        lines.push(`  ${V2_VIOLET('│')} ⌕ ${searchContent}${' '.repeat(pad)}${V2_VIOLET('│')}`);
+        lines.push(V2_VIOLET(`  ╰${'─'.repeat(inner)}╯`));
+        if (layout.kind === 'full') lines.push('');
+
+        const listRows = pageSize * layout.itemRows;
+        const listStart = lines.length;
+        if (count === 0) {
+          lines.push('');
+          lines.push(`     ${chalk.yellow('No matching plugins found.')}`);
+        } else {
+          lines.push(start > 0 ? `   ${chalk.gray('↑ more above')}` : '');
+          for (let i = start; i < end; i++) renderItem(lines, results[i], i === cursor, boxWidth, layout.itemRows);
+        }
+        while (lines.length < listStart + 1 + listRows) lines.push('');
+        lines.push(count > 0 && end < count ? `   ${chalk.gray('↓ more below')}` : '');
+
+        if (layout.kind === 'full') {
+          lines.push('');
+          lines.push(...fullFooter.map((l) => `  ${l}`));
+        } else {
+          lines.push(`  ${footerLine(COMPACT_FOOTER_KEYS, boxWidth - 2)}`);
+        }
       }
 
-      lines.push('');
-      lines.push(...footer);
-
-      const frame = lines.join('\n');
+      // Below ~24 columns the box is wider than the terminal; cut lines so
+      // none wraps and the frame keeps exactly one row per line.
+      const frame = (boxWidth > termWidth ? lines.map((l) => truncate(l, termWidth)) : lines).join('\n');
       write(eraseSequence() + frame);
       lastRows = getVisualRowCount(frame, termWidth);
     }
@@ -462,19 +603,6 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
           body = null;
         }
 
-        write(CLEAR_SCREEN);
-        lastRows = 0;
-        write(SHOW_CURSOR);
-        const detail = buildDetailLines(p, {
-          termWidth: output.columns || 80,
-          body,
-          skillPath,
-          isInstalled,
-          isSelected,
-          categoryLabel: getCategoryLabel(p, labels)
-        });
-        write(detail.join('\n') + '\n\n');
-
         const choices = [];
         if (!isInstalled) {
           choices.push({
@@ -490,6 +618,23 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
           });
         }
         choices.push({ name: '⬅️ Go back to search', value: 'back' });
+
+        write(CLEAR_SCREEN);
+        lastRows = 0;
+        write(SHOW_CURSOR);
+        const detail = buildDetailLines(p, {
+          termWidth: output.columns || 80,
+          rows: output.rows,
+          // The picker: message line, one row per choice, a blank line and
+          // the key help line (@inquirer/select).
+          reservedRows: choices.length + 3,
+          body,
+          skillPath,
+          isInstalled,
+          isSelected,
+          categoryLabel: getCategoryLabel(p, labels)
+        });
+        write(detail.join('\n') + '\n');
 
         try {
           action = await promptAction({ message: 'Select action:', choices });
@@ -527,13 +672,43 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
       render();
     }
 
-    function handleKey(str, key) {
+    // Append typed or pasted text to the query. Line breaks and tabs separate
+    // words; escape sequences and other control characters are dropped.
+    function appendText(str, state) {
+      if (query.length >= MAX_QUERY_LENGTH) return;
+      const words = clampLength(str, MAX_QUERY_LENGTH * 4).replace(/[\t\n\v\f\r\u0085\u2028\u2029]+/g, ' ');
+      const text = sanitizeQueryInput(words);
+      if (!text) return;
+      const next = clampLength((query + text).replace(/\s+/g, ' ').replace(/^ /, ''), MAX_QUERY_LENGTH);
+      if (next !== query) {
+        query = next;
+        state.queryChanged = true;
+      }
+    }
+
+    // Results must reflect the query before a key that acts on them.
+    function syncResults(state) {
+      if (!state.queryChanged) return;
+      updateResults();
+      state.queryChanged = false;
+      state.dirty = true;
+    }
+
+    function handleKey(str, key, pasted, state) {
       const name = key.name;
 
       if (key.ctrl && name === 'c') {
         finish(new Error('force closed'));
         return;
       }
+
+      const isNavigation = NAVIGATION_KEYS.has(name);
+      if (!isNavigation && typeof str === 'string' && (pasted || Array.from(str).length > 1)) {
+        appendText(str, state); // pasted text, spaces and line breaks included
+        return;
+      }
+      if (pasted && !isNavigation) return; // stray escape sequences in a paste
+
       if (name === 'escape') {
         finish(null, null);
         return;
@@ -542,6 +717,8 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
         finish(null, Array.from(selectedIds));
         return;
       }
+
+      syncResults(state);
       if (name === 'return' || name === 'enter') {
         const p = results[cursor];
         if (p) openDetail(p);
@@ -552,24 +729,24 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
       const move = (next) => {
         if (count === 0) return;
         cursor = next;
-        render();
+        state.dirty = true;
       };
+      const page = Math.max(1, pageSize);
 
       switch (name) {
         case 'up': return move((cursor - 1 + count) % count);
         case 'down': return move((cursor + 1) % count);
-        case 'pageup': return move(Math.max(0, cursor - pageSize));
-        case 'pagedown': return move(Math.min(count - 1, cursor + pageSize));
+        case 'pageup': return move(Math.max(0, cursor - page));
+        case 'pagedown': return move(Math.min(count - 1, cursor + page));
         case 'home': return move(0);
         case 'end': return move(count - 1);
         case 'space':
-          if (toggle(results[cursor])) render();
+          if (toggle(results[cursor])) state.dirty = true;
           return;
         case 'backspace':
           if (query) {
             query = dropLastGrapheme(query);
-            updateResults();
-            render();
+            state.queryChanged = true;
           }
           return;
         default:
@@ -579,29 +756,43 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
       if (key.ctrl && name === 'u') {
         if (query) {
           query = '';
-          updateResults();
-          render();
+          state.queryChanged = true;
         }
         return;
       }
 
       if (key.ctrl || key.meta) return;
+      if (typeof str === 'string') appendText(str, state);
+    }
 
-      const typed = sanitizeQueryInput(str);
-      if (typed) {
-        query += typed;
-        updateResults();
-        render();
+    function isPrintable(str) {
+      return typeof str === 'string' && /[^\s\p{C}]/u.test(str);
+    }
+
+    function drain() {
+      drainHandle = null;
+      const batch = queue;
+      queue = [];
+      if (mode !== 'list') return;
+      const pasted = batch.length > 1 && batch.some((e) => isPrintable(e.str));
+      const state = { queryChanged: false, dirty: false };
+      try {
+        for (const { str, key } of batch) {
+          if (mode !== 'list') return;
+          handleKey(str, key, pasted, state);
+        }
+        if (mode !== 'list') return;
+        syncResults(state);
+        if (state.dirty) render();
+      } catch (err) {
+        finish(err);
       }
     }
 
     function onKeypress(str, key) {
       if (mode !== 'list') return;
-      try {
-        handleKey(str, key || {});
-      } catch (err) {
-        finish(err);
-      }
+      queue.push({ str, key: key || {} });
+      if (!drainHandle) drainHandle = setImmediate(drain);
     }
 
     try {
@@ -624,15 +815,15 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
 module.exports = {
   interactiveSearchCheckbox,
   // pure helpers
-  buildFuse,
-  searchRegistry,
   computeWindow,
-  computePageSize,
+  computeLayout,
+  detailBodyLines,
   loadCategoryLabels,
   getCategoryLabel,
   renderMarkdownLines,
   buildDetailLines,
   packFooter,
+  footerLine,
   // re-exported text helpers
   stringWidth,
   truncate,

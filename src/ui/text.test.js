@@ -11,8 +11,28 @@ const {
   getVisualRowCount,
   sanitizeTerminalInput,
   sanitizeQueryInput,
-  toSingleLine
+  toSingleLine,
+  clampLength
 } = require('./text');
+
+// Deterministic PRNG for the fuzz tests.
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const ESC_OR_C1 = /[\u001B\u0080-\u009F]/;
+const elapsed = (fn) => {
+  const t = process.hrtime.bigint();
+  const out = fn();
+  return { out, ms: Number(process.hrtime.bigint() - t) / 1e6 };
+};
 
 const RED = (s) => `\u001B[31m${s}\u001B[39m`;
 
@@ -195,6 +215,27 @@ describe('wrapText', () => {
   it('returns a single empty line for empty input', () => {
     expect(wrapText('', 10)).toEqual(['']);
   });
+
+  it('drops indentation rather than overflow when a wide character follows it', () => {
+    expect(wrapText(' 한 x', 2)).toEqual(['한', 'x']);
+    expect(wrapText('   👨‍👩‍👧b', 4)).toEqual(['👨‍👩‍👧b']);
+    expect(wrapText('  한', 4)).toEqual(['  한']); // indentation kept when it fits
+    expect(wrapText('\u3000\u3000\u3000ab', 4)).toEqual(['\u3000ab']);
+  });
+
+  it('fuzz: random spaces, CJK and emoji never overflow and lose no content', () => {
+    const pool = ['a', 'b', 'xy', ' ', '  ', '\u3000', '한', '글', '漢', 'ｱ', '😀', '👨‍👩‍👧', '❤️', 'é', '—', '\u200B'];
+    const rand = mulberry32(42);
+    for (let i = 0; i < 3000; i++) {
+      let s = '';
+      const n = Math.floor(rand() * 40);
+      for (let j = 0; j < n; j++) s += pool[Math.floor(rand() * pool.length)];
+      const width = 2 + Math.floor(rand() * 20);
+      const lines = wrapText(s, width);
+      for (const l of lines) expect(stringWidth(l), `${JSON.stringify(s)} @${width}`).toBeLessThanOrEqual(width);
+      expect(lines.join('').replace(/\s+/g, '')).toBe(s.replace(/\s+/g, ''));
+    }
+  });
 });
 
 describe('getVisualRowCount', () => {
@@ -259,12 +300,60 @@ describe('sanitizeTerminalInput', () => {
   it('passes non-strings through', () => {
     expect(sanitizeTerminalInput(undefined)).toBe(undefined);
   });
+
+  it('removes an unterminated string sequence to the end, and stops one at the next ESC', () => {
+    expect(sanitizeTerminalInput('a\u001B]0;evil title')).toBe('a');
+    expect(sanitizeTerminalInput('a\u009Dpayload\nmore')).toBe('a');
+    expect(sanitizeTerminalInput('a\u001B]0;t\u001B[31mb')).toBe('ab');
+    expect(sanitizeTerminalInput('a\u001BPdcs\u001B\\b\u009Fapc\u009Cc')).toBe('abc');
+  });
+
+  it('runs in linear time on hostile input (no ReDoS)', () => {
+    const hostile = {
+      'unterminated OSC openers': '\u001B]'.repeat(100000),
+      'OSC openers with text': '\u001B]a '.repeat(50000),
+      'C1 OSC run': 'Looks normal ' + '\u009D'.repeat(60000),
+      'C1 OSC between words': 'word \u009D'.repeat(30000),
+      'DCS openers': '\u001BP'.repeat(100000),
+      'CSI parameters': '\u001B[' + ';'.repeat(200000),
+      'C1 CSI parameters': '\u009B' + ';'.repeat(200000),
+      'CSI openers': '\u001B['.repeat(100000),
+      'OSC key/value pairs': '\u001B]' + 'a;'.repeat(100000)
+    };
+    for (const [label, input] of Object.entries(hostile)) {
+      const { out, ms } = elapsed(() => sanitizeTerminalInput(input));
+      expect(ms, label).toBeLessThan(100);
+      expect(out, label).not.toMatch(ESC_OR_C1);
+      const single = elapsed(() => toSingleLine(input));
+      expect(single.ms, label).toBeLessThan(100);
+      expect(single.out, label).not.toMatch(ESC_OR_C1);
+      const query = elapsed(() => sanitizeQueryInput(input));
+      expect(query.ms, label).toBeLessThan(100);
+      expect(query.out, label).not.toMatch(ESC_OR_C1);
+    }
+  });
 });
 
 describe('toSingleLine', () => {
   it('collapses whitespace and newlines', () => {
     expect(toSingleLine('  a\n b\t\tc  ')).toBe('a b c');
     expect(toSingleLine(null)).toBe('');
+  });
+
+  it('bounds the input length before sanitizing', () => {
+    expect(toSingleLine('x'.repeat(100000))).toHaveLength(2000);
+    // 5000 chars in, only the first 2000 (400 "  a  " blocks) are kept.
+    expect(toSingleLine('  a  '.repeat(1000))).toBe(Array(400).fill('a').join(' '));
+  });
+});
+
+describe('clampLength', () => {
+  it('cuts long strings without splitting a surrogate pair', () => {
+    expect(clampLength('abcdef', 3)).toBe('abc');
+    expect(clampLength('ab', 3)).toBe('ab');
+    expect(clampLength('a😀b', 2)).toBe('a');
+    expect(clampLength('a😀b', 3)).toBe('a😀');
+    expect(clampLength(undefined, 3)).toBe(undefined);
   });
 });
 
