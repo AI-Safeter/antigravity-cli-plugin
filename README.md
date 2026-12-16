@@ -11,9 +11,8 @@
   <a href="https://github.com/AI-Safeter/antigravity-cli-plugin/actions/workflows/ci.yml"><img src="https://github.com/AI-Safeter/antigravity-cli-plugin/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
 
-<!-- counts: updated at release -->
 
-`ag-plugin` is a CLI plugin manager for `antigravity-cli`. It indexes 309 agent skills across 16 categories from 13 public open-source repositories. The dashboard has four actions: browse by category, fuzzy-search by keyword, list and uninstall what you have, and add or sync upstream sources. The same operations are available as plain commands (`ag-plugin install`, `ag-plugin search --json`, ...) for scripts and CI. Skill content stays at its upstream source; the manager indexes it and routes installs.
+`ag-plugin` is a CLI plugin manager for `antigravity-cli`. It indexes 306 agent skills across 16 categories: 269 from 12 public open-source repositories plus 37 bundled with this package. The dashboard has four actions: browse by category, fuzzy-search by keyword, list and uninstall what you have, and add or sync upstream sources. The same operations are available as plain commands (`ag-plugin install`, `ag-plugin search --json`, ...) for scripts and CI. Skill content stays at its upstream source; the manager indexes it and routes installs.
 
 ## Prerequisites
 
@@ -142,36 +141,33 @@ Relative paths are resolved against the current directory. Setting both `AG_PLUG
 
 ## What's inside
 
-<!-- counts: updated at release -->
 
 | Category | Count | | Category | Count |
 |---|---:|---|---|---:|
-| Workflow & Process | 99 | | Architecture & Patterns | 13 |
-| Mobile, Desktop & Game | 29 | | Backend & APIs | 12 |
-| Testing & Quality | 25 | | Databases & Storage | 12 |
-| Frontend & UI | 18 | | Data Engineering | 10 |
+| Workflow & Process | 83 | | Backend & APIs | 13 |
+| Mobile, Desktop & Game | 29 | | Architecture & Patterns | 12 |
+| Testing & Quality | 26 | | Data Engineering | 11 |
+| DevOps & Infrastructure | 19 | | Vendor Integrations | 11 |
+| Languages | 17 | | AI, ML & Agents | 10 |
 | Scientific Computing | 17 | | Documents & Creative | 10 |
-| Languages | 15 | | AI, ML & Agents | 9 |
-| DevOps & Infrastructure | 15 | | Vendor Integrations | 9 |
-| | | | Security & Compliance | 8 |
-| | | | Build & Tooling | 8 |
-| | | | **Total** | **309** |
+| Frontend & UI | 16 | | Build & Tooling | 9 |
+| Databases & Storage | 14 | | Security & Compliance | 9 |
+| | | | **Total** | **306** |
 
 ## Upstream sources
 
 Each skill comes from one of these public repositories. The manager doesn't modify upstream content; it copies the original SKILL.md (or, for awesome-cursorrules, the original `.mdc` file plus a generated wrapper) into your plugins directory at install time. Each upstream repo retains its own license.
 
-<!-- counts: updated at release -->
 
 | Source | Skills | URL |
 |---|---:|---|
+| TerminalSkills / skills | 60 | https://github.com/TerminalSkills/skills |
 | PatrickJS / awesome-cursorrules | 46 | https://github.com/PatrickJS/awesome-cursorrules |
-| TerminalSkills / skills | 43 | https://github.com/TerminalSkills/skills |
 | Local (this repo) | 37 | — |
-| EveryInc / compound-engineering-plugin | 34 | https://github.com/EveryInc/compound-engineering-plugin |
-| mattpocock / skills | 28 | https://github.com/mattpocock/skills |
 | quodsoler / unreal-engine-skills | 27 | https://github.com/quodsoler/unreal-engine-skills |
 | addyosmani / agent-skills | 23 | https://github.com/addyosmani/agent-skills |
+| EveryInc / compound-engineering-plugin | 21 | https://github.com/EveryInc/compound-engineering-plugin |
+| mattpocock / skills | 21 | https://github.com/mattpocock/skills |
 | wshobson / agents | 19 | https://github.com/wshobson/agents |
 | K-Dense-AI / scientific-agent-skills | 18 | https://github.com/K-Dense-AI/scientific-agent-skills |
 | anthropics / skills | 15 | https://github.com/anthropics/skills |
