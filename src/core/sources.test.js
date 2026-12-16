@@ -1,4 +1,4 @@
-import { describe, it, expect, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, vi, afterAll, afterEach, beforeEach } from 'vitest';
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -10,15 +10,21 @@ const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-sources-'));
 process.env.AG_PLUGIN_HOME = path.join(TMP, 'home');
 process.env.AG_PLUGIN_SKILLS_DIR = path.join(TMP, 'home', 'skills');
 
+const fsExtra = require('fs-extra');
 const paths = require('./paths');
+const gitModule = require('./git');
 const {
   loadSources,
   saveSources,
   isCachePopulated,
   ensureSourceCache,
+  updateSourceCache,
   syncSources,
   mapWithConcurrency,
-  writeJsonAtomic
+  writeJsonAtomic,
+  networkTimeoutMs,
+  GIT_NETWORK_TIMEOUT_MS,
+  STATE_PATH
 } = require('./sources');
 
 const SHIPPED = JSON.parse(fs.readFileSync(paths.SHIPPED_SOURCES_PATH, 'utf8'));
@@ -74,10 +80,27 @@ function readCached(id, rel) {
 
 function tempLeftovers() {
   if (!fs.existsSync(paths.CACHE_SOURCES_DIR)) return [];
-  return fs.readdirSync(paths.CACHE_SOURCES_DIR).filter(n => n.includes('.tmp-'));
+  return fs.readdirSync(paths.CACHE_SOURCES_DIR).filter(n => n.includes('.tmp-') || n.includes('.old-'));
+}
+
+// Count git subcommands run through core/git while `fn` runs.
+async function countGit(fn) {
+  const calls = [];
+  const real = gitModule.runGitAsync;
+  const spy = vi.spyOn(gitModule, 'runGitAsync').mockImplementation((args, opts) => {
+    calls.push(args[0]);
+    return real(args, opts);
+  });
+  try {
+    const result = await fn();
+    return { calls, result };
+  } finally {
+    spy.mockRestore();
+  }
 }
 
 afterAll(() => fs.rmSync(TMP, { recursive: true, force: true }));
+afterEach(() => vi.restoreAllMocks());
 
 describe('sandbox', () => {
   it('resolves every path inside the temp dir', () => {
@@ -207,11 +230,14 @@ describe('ensureSourceCache', () => {
 
   it('shares one clone between concurrent callers', async () => {
     const up = makeUpstream();
-    const results = await Promise.all([
+    const { calls, result: results } = await countGit(() => Promise.all([
+      ensureSourceCache({ id: 'ensure-shared', url: up.url }),
       ensureSourceCache({ id: 'ensure-shared', url: up.url }),
       ensureSourceCache({ id: 'ensure-shared', url: up.url })
-    ]);
+    ]));
+    expect(calls.filter(c => c === 'clone')).toHaveLength(1);
     expect(results[0]).toBe(results[1]);
+    expect(results[1]).toBe(results[2]);
     expect(readCached('ensure-shared', 'README.md')).toBe('v1\n');
     expect(tempLeftovers()).toEqual([]);
   });
@@ -228,6 +254,23 @@ describe('ensureSourceCache', () => {
     await expect(ensureSourceCache({ id: '../escape', url: 'x' })).rejects.toThrow(/Invalid source id/);
     await expect(ensureSourceCache({ id: 'local', url: 'local' })).rejects.toThrow(/no git cache/);
     await expect(ensureSourceCache({ id: 'no-url' })).rejects.toThrow(/no git URL configured/);
+  });
+
+  it('validates the URL before cloning', async () => {
+    const { calls } = await countGit(async () => {
+      await expect(ensureSourceCache({ id: 'ensure-ext', url: 'ext::sh%20-c%20id', name: 'Ext' }))
+        .rejects.toThrow(/^Cannot clone source 'Ext': .*not allowed/);
+      await expect(ensureSourceCache({ id: 'ensure-dash', url: '--upload-pack=evil' }))
+        .rejects.toThrow(/must not start with "-"/);
+    });
+    expect(calls).toEqual([]);
+    expect(fs.existsSync(paths.getCacheDir('ensure-ext'))).toBe(false);
+  });
+
+  it('accepts the lenient 3.3.1-style source ids', async () => {
+    const up = makeUpstream({ 'f.txt': 'mixed' });
+    await ensureSourceCache({ id: 'My.Source_1', url: up.url });
+    expect(readCached('My.Source_1', 'f.txt')).toBe('mixed');
   });
 
   it('sweeps temp dirs left by dead processes', async () => {
@@ -364,5 +407,275 @@ describe('syncSources', () => {
     expect(result).toEqual({ synced: ['sync-cb'], failed: [] });
     expect(await syncSources(undefined)).toEqual({ synced: [], failed: [] });
     expect(await syncSources([])).toEqual({ synced: [], failed: [] });
+  });
+});
+
+describe('syncSources: cache swaps and updates', () => {
+  it('fetches instead of re-cloning when url.<base>.insteadOf rewrites the URL', async () => {
+    const up = makeUpstream({ 'i.md': 'v1' });
+    const alias = 'https://git.example.invalid/mirror/';
+    const gitconfig = path.join(TMP, 'insteadof.gitconfig');
+    fs.writeFileSync(gitconfig, `[url "${pathToFileURL(path.dirname(up.bare)).href}/"]\n\tinsteadOf = ${alias}\n`);
+    const saved = process.env.GIT_CONFIG_GLOBAL;
+    process.env.GIT_CONFIG_GLOBAL = gitconfig;
+    try {
+      const src = { id: 'sync-insteadof', name: 'I', url: `${alias}${path.basename(up.bare)}`, enabled: true };
+      expect((await syncSources([src])).failed).toEqual([]);
+      const cacheDir = paths.getCacheDir('sync-insteadof');
+      fs.writeFileSync(path.join(cacheDir, 'marker'), 'same checkout');
+      const inode = fs.statSync(cacheDir).ino;
+
+      pushCommit(up, { 'i.md': 'v2' });
+      const { calls, result } = await countGit(() => syncSources([src]));
+      expect(result.failed).toEqual([]);
+      expect(calls).toEqual(['config', 'fetch', 'reset']);
+      expect(fs.statSync(cacheDir).ino).toBe(inode);
+      expect(fs.readFileSync(path.join(cacheDir, 'marker'), 'utf8')).toBe('same checkout');
+      expect(readCached('sync-insteadof', 'i.md')).toBe('v2');
+    } finally {
+      if (saved === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = saved;
+    }
+  });
+
+  it("follows a switch of the remote's default branch", async () => {
+    const up = makeUpstream({ 'b.md': 'main' });
+    const src = { id: 'sync-branch', name: 'B', url: up.url, enabled: true };
+    await syncSources([src]);
+    git(['checkout', '-q', '-b', 'next'], up.work);
+    pushCommit(up, { 'b.md': 'next' });
+    git(['push', '-q', 'origin', 'next'], up.work);
+    git(['symbolic-ref', 'HEAD', 'refs/heads/next'], up.bare);
+    expect((await syncSources([src])).failed).toEqual([]);
+    expect(readCached('sync-branch', 'b.md')).toBe('next');
+  });
+
+  it('keeps the old cache when the new clone cannot be swapped in', async () => {
+    const up = makeUpstream({ 'k.md': 'old' });
+    const src = { id: 'sync-swap', name: 'S', url: up.url, enabled: true };
+    await syncSources([src]);
+    const cacheDir = paths.getCacheDir('sync-swap');
+    git(['remote', 'set-url', 'origin', 'https://example.invalid/moved.git'], cacheDir); // forces a re-clone
+    pushCommit(up, { 'k.md': 'new' });
+
+    const realRename = fsExtra.rename;
+    vi.spyOn(fsExtra, 'rename').mockImplementation(async (from, to) => {
+      if (to === cacheDir && String(from).includes('.tmp-')) {
+        throw Object.assign(new Error('EIO: simulated rename failure'), { code: 'EIO' });
+      }
+      return realRename(from, to);
+    });
+    const result = await syncSources([src]);
+    vi.restoreAllMocks();
+
+    expect(result.failed[0].error).toMatch(/simulated rename failure/);
+    expect(readCached('sync-swap', 'k.md')).toBe('old');
+    expect(await isCachePopulated(cacheDir)).toBe(true);
+    expect(tempLeftovers()).toEqual([]);
+  });
+
+  it('removes stale .tmp-/.old- siblings at the start of a sync', async () => {
+    const up = makeUpstream();
+    const src = { id: 'sync-stale', name: 'St', url: up.url, enabled: true };
+    await syncSources([src]);
+    const cacheDir = paths.getCacheDir('sync-stale');
+    const stale = [`${cacheDir}.old-2147483646-dead`, `${cacheDir}.tmp-2147483646-dead`];
+    for (const dir of stale) fs.mkdirSync(path.join(dir, '.git'), { recursive: true });
+    const unrelated = `${cacheDir}.old-notapid`;
+    fs.mkdirSync(unrelated);
+    await syncSources([src], { update: false });
+    for (const dir of stale) expect(fs.existsSync(dir)).toBe(false);
+    expect(fs.existsSync(unrelated)).toBe(true);
+    fs.rmSync(unrelated, { recursive: true });
+  });
+
+  it('does not re-clone after a fetch timeout', async () => {
+    const up = makeUpstream();
+    const src = { id: 'sync-timeout', name: 'T', url: up.url, enabled: true };
+    await syncSources([src]);
+    const real = gitModule.runGitAsync;
+    const calls = [];
+    vi.spyOn(gitModule, 'runGitAsync').mockImplementation((args, opts) => {
+      calls.push(args[0]);
+      if (args[0] === 'fetch') {
+        return Promise.reject(Object.assign(new Error('git fetch timed out after 5ms'), { timedOut: true }));
+      }
+      return real(args, opts);
+    });
+    const result = await syncSources([src], { timeoutMs: 5 });
+    expect(calls).toEqual(['config', 'fetch']);
+    expect(result.failed[0].error).toMatch(/^git fetch timed out after 5ms \(set AG_PLUGIN_GIT_TIMEOUT_MS/);
+  });
+
+  it('never runs git in an enclosing repository when a cache is corrupt', async () => {
+    const up = makeUpstream({ 'payload.md': 'from upstream' });
+    const src = { id: 'sync-enclosed', name: 'E', url: up.url, enabled: true };
+    await syncSources([src]);
+    const outer = paths.CACHE_SOURCES_DIR;
+    git(['init', '-q'], outer);
+    git(['remote', 'add', 'origin', up.url], outer);
+    try {
+      const cacheDir = paths.getCacheDir('sync-enclosed');
+      fs.writeFileSync(path.join(cacheDir, '.git', 'HEAD'), 'garbage');
+      expect((await syncSources([src])).failed).toEqual([]);
+      expect(readCached('sync-enclosed', 'payload.md')).toBe('from upstream');
+      expect(fs.existsSync(path.join(outer, '.git', 'FETCH_HEAD'))).toBe(false);
+      expect(fs.existsSync(path.join(outer, 'payload.md'))).toBe(false);
+    } finally {
+      fs.rmSync(path.join(outer, '.git'), { recursive: true, force: true });
+    }
+  });
+
+  it('reports invalid URLs per source without running git', async () => {
+    const up = makeUpstream();
+    const sources = [
+      { id: 'sync-ext', name: 'Ext', url: 'ext::sh -c id', enabled: true },
+      { id: 'sync-ok', name: 'Ok', url: up.url, enabled: true }
+    ];
+    const { calls, result } = await countGit(() => syncSources(sources));
+    expect(result.synced).toEqual(['sync-ok']);
+    expect(result.failed).toEqual([{ id: 'sync-ext', name: 'Ext', error: expect.stringMatching(/^Invalid URL for source 'sync-ext': /) }]);
+    expect(calls).toEqual(['clone']);
+  });
+
+  it('strips terminal control characters from failure messages', async () => {
+    vi.spyOn(gitModule, 'runGitAsync').mockRejectedValue(new Error('git clone exited with code 128: \u001b]0;pwned\u0007fatal: \u001b[31mnope\u009b'));
+    const events = [];
+    const result = await syncSources([{ id: 'sync-esc', name: 'Esc', url: 'https://example.invalid/x.git', enabled: true }], {
+      onProgress: e => events.push(e)
+    });
+    expect(result.failed[0].error).toBe('git clone exited with code 128: ]0;pwnedfatal: [31mnope');
+    expect(events.find(e => e.status === 'fail').error).toBe(result.failed[0].error);
+  });
+
+  it('updateSourceCache fetches one source, cloning it if needed', async () => {
+    const up = makeUpstream({ 'u.md': 'v1' });
+    const src = { id: 'update-one', name: 'U1', url: up.url };
+    expect(await updateSourceCache(src)).toBe(paths.getCacheDir('update-one'));
+    pushCommit(up, { 'u.md': 'v2' });
+    await updateSourceCache(src);
+    expect(readCached('update-one', 'u.md')).toBe('v2');
+    await expect(updateSourceCache({ id: 'update-bad', url: 'ext::x' })).rejects.toThrow(/Invalid URL/);
+  });
+});
+
+describe('network timeout', () => {
+  it('defaults to a generous cap and honours AG_PLUGIN_GIT_TIMEOUT_MS', () => {
+    expect(GIT_NETWORK_TIMEOUT_MS).toBe(60 * 60 * 1000);
+    expect(networkTimeoutMs({})).toBe(GIT_NETWORK_TIMEOUT_MS);
+    expect(networkTimeoutMs({ AG_PLUGIN_GIT_TIMEOUT_MS: '90000' })).toBe(90000);
+    expect(networkTimeoutMs({ AG_PLUGIN_GIT_TIMEOUT_MS: '0' })).toBe(0);
+    expect(networkTimeoutMs({ AG_PLUGIN_GIT_TIMEOUT_MS: 'soon' })).toBe(GIT_NETWORK_TIMEOUT_MS);
+    expect(networkTimeoutMs({ AG_PLUGIN_GIT_TIMEOUT_MS: '-1' })).toBe(GIT_NETWORK_TIMEOUT_MS);
+  });
+
+  it('passes the cap (0 = none) to git', async () => {
+    const seen = [];
+    vi.spyOn(gitModule, 'runGitAsync').mockImplementation(async (args, opts) => {
+      seen.push(opts.timeoutMs);
+      throw new Error('stop');
+    });
+    const saved = process.env.AG_PLUGIN_GIT_TIMEOUT_MS;
+    process.env.AG_PLUGIN_GIT_TIMEOUT_MS = '0';
+    try {
+      await syncSources([{ id: 'timeout-env', url: 'https://example.invalid/x.git', enabled: true }]);
+    } finally {
+      if (saved === undefined) delete process.env.AG_PLUGIN_GIT_TIMEOUT_MS;
+      else process.env.AG_PLUGIN_GIT_TIMEOUT_MS = saved;
+    }
+    expect(seen).toEqual([0]);
+  });
+});
+
+describe('sources.json migrations', () => {
+  const awesome = { id: 'antigravity-awesome-skills', name: 'Awesome', url: 'https://github.com/sickn33/antigravity-awesome-skills', enabled: true, builtin: true };
+  const writeUser = (list) => {
+    fs.mkdirSync(path.dirname(paths.USER_SOURCES_PATH), { recursive: true });
+    fs.writeFileSync(paths.USER_SOURCES_PATH, JSON.stringify(list));
+  };
+  const readUser = () => JSON.parse(fs.readFileSync(paths.USER_SOURCES_PATH, 'utf8'));
+  const state = () => JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
+
+  beforeEach(() => {
+    fs.rmSync(paths.USER_SOURCES_PATH, { force: true });
+    fs.rmSync(STATE_PATH, { force: true });
+  });
+
+  it('disables antigravity-awesome-skills once for upgrading users', async () => {
+    const mine = { id: 'mine', name: 'Mine', url: 'https://example.com/m.git', enabled: true };
+    writeUser([awesome, mine]);
+    const list = await loadSources();
+    expect(list.find(s => s.id === awesome.id).enabled).toBe(false);
+    expect(readUser()).toEqual([{ ...awesome, enabled: false }, mine]);
+    expect(state().migrations).toEqual(['3.4.0-disable-antigravity-awesome-skills']);
+
+    // The user turns it back on: never overridden again.
+    writeUser([awesome, mine]);
+    expect((await loadSources()).find(s => s.id === awesome.id).enabled).toBe(true);
+    expect(readUser()[0].enabled).toBe(true);
+    expect(state().migrations).toEqual(['3.4.0-disable-antigravity-awesome-skills']);
+  });
+
+  it('only records the migration for fresh installs and keeps other state', async () => {
+    fs.mkdirSync(path.dirname(STATE_PATH), { recursive: true });
+    fs.writeFileSync(STATE_PATH, JSON.stringify({ other: 1, migrations: ['older'] }));
+    const list = await loadSources({ seed: true });
+    expect(list.find(s => s.id === awesome.id).enabled).toBe(false);
+    expect(state()).toEqual({ other: 1, migrations: ['older', '3.4.0-disable-antigravity-awesome-skills'] });
+
+    // Enabling it after a fresh install sticks.
+    writeUser(readUser().map(s => (s.id === awesome.id ? { ...s, enabled: true } : s)));
+    expect((await loadSources()).find(s => s.id === awesome.id).enabled).toBe(true);
+  });
+
+  it('writes nothing for read-only loads without a user file', async () => {
+    const list = await loadSources();
+    expect(list.find(s => s.id === awesome.id).enabled).toBe(false);
+    expect(fs.existsSync(paths.USER_SOURCES_PATH)).toBe(false);
+    expect(fs.existsSync(STATE_PATH)).toBe(false);
+  });
+
+  it('records the migration when saveSources creates the user file', async () => {
+    const list = await loadSources();
+    await saveSources(list.map(s => (s.id === awesome.id ? { ...s, enabled: true } : s)));
+    expect(state().migrations).toEqual(['3.4.0-disable-antigravity-awesome-skills']);
+    expect((await loadSources()).find(s => s.id === awesome.id).enabled).toBe(true);
+  });
+
+  it('does not rewrite a user file that needs no change', async () => {
+    const user = [{ id: 'local', name: 'L', url: 'local', enabled: true }];
+    writeUser(user);
+    const before = fs.statSync(paths.USER_SOURCES_PATH).ino;
+    await loadSources();
+    expect(fs.statSync(paths.USER_SOURCES_PATH).ino).toBe(before);
+    expect(state().migrations).toContain('3.4.0-disable-antigravity-awesome-skills');
+  });
+});
+
+describe('writeFileAtomic through symlinks', () => {
+  beforeEach(() => fs.rmSync(paths.USER_SOURCES_PATH, { force: true }));
+
+  it('keeps a symlinked sources.json a symlink and updates its target', async () => {
+    const dotfiles = path.join(TMP, 'dotfiles');
+    fs.mkdirSync(dotfiles, { recursive: true });
+    const real = path.join(dotfiles, 'sources.json');
+    fs.writeFileSync(real, '[]');
+    fs.mkdirSync(path.dirname(paths.USER_SOURCES_PATH), { recursive: true });
+    fs.symlinkSync(real, paths.USER_SOURCES_PATH);
+
+    const list = [{ id: 'local', name: 'L', url: 'local', enabled: true, builtin: true }];
+    await saveSources(list);
+    expect(fs.lstatSync(paths.USER_SOURCES_PATH).isSymbolicLink()).toBe(true);
+    expect(JSON.parse(fs.readFileSync(real, 'utf8'))).toEqual(list);
+    expect(fs.readdirSync(dotfiles)).toEqual(['sources.json']);
+  });
+
+  it('creates the target of a dangling symlink', async () => {
+    const real = path.join(TMP, 'dotfiles2', 'nested', 'sources.json');
+    fs.mkdirSync(path.dirname(paths.USER_SOURCES_PATH), { recursive: true });
+    fs.symlinkSync(real, paths.USER_SOURCES_PATH);
+    await saveSources([{ id: 'local', url: 'local', enabled: true }]);
+    expect(fs.lstatSync(paths.USER_SOURCES_PATH).isSymbolicLink()).toBe(true);
+    expect(JSON.parse(fs.readFileSync(real, 'utf8'))).toEqual([{ id: 'local', url: 'local', enabled: true }]);
   });
 });

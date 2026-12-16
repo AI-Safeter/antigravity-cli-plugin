@@ -19,6 +19,7 @@ const {
   writeJsonAtomic
 } = require('../src/core/sources');
 const { parseFrontmatter, stringField } = require('../src/core/frontmatter');
+const { stripControlChars } = require('../src/core/git');
 
 // Bump this when changing the registry.json shape so old user-side registries
 // get rebuilt automatically on next launch.
@@ -38,10 +39,12 @@ const INCLUDE_ALL_SOURCES = new Set([
 // Changing these changes published ids (categories.json, installed plugins).
 const MDC_STEM_SUFFIXES = [/-cursorrules-prompt-file$/, /-cursorrules-pro$/, /-cursorrules$/];
 
+// Log lines embed upstream-controlled text (file paths, YAML errors, git
+// stderr), so control characters are stripped before anything is printed.
 function resolveLogger(log) {
   if (log === null) return () => {};
-  if (typeof log === 'function') return log;
-  return (msg) => console.log(msg);
+  const sink = typeof log === 'function' ? log : (msg) => console.log(msg);
+  return (msg) => sink(stripControlChars(msg));
 }
 
 function toPosix(p) {
@@ -325,10 +328,10 @@ async function syncMissingRemoteCaches(sources, { onProgress, log } = {}) {
 
   if (result.failed.length > 0) {
     const details = result.failed.map(f => `${f.id}: ${f.error}`).join('; ');
-    const err = new Error(
+    const err = new Error(stripControlChars(
       `Failed to clone source(s) [${result.failed.map(f => f.id).join(', ')}]: ${details}. ` +
       `Check your network, or clone the source manually into ${CACHE_SOURCES_DIR}${path.sep}<id> and re-run.`
-    );
+    ));
     err.failed = result.failed;
     throw err;
   }
@@ -368,7 +371,7 @@ async function generateRegistry(options = {}) {
   const cacheDirFor = (id) => {
     if (cacheRoot === CACHE_SOURCES_DIR) return getCacheDir(id);
     if (typeof id !== 'string' || !SOURCE_ID_RE.test(id)) {
-      throw new Error(`Invalid source id '${id}': must be lowercase kebab-case.`);
+      throw new Error(`Invalid source id '${id}': use letters, digits, '.', '_' or '-' (no path separators).`);
     }
     return path.join(cacheRoot, id);
   };

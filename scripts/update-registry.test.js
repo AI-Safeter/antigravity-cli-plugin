@@ -323,6 +323,62 @@ describe('generateRegistry', () => {
     expect(console.log).toHaveBeenCalledWith('Generated registry with 12 skills (3 local, 9 remote).');
   });
 
+  it('strips terminal control characters from log lines', async () => {
+    const root = path.join(TMP, 'esc-cache');
+    const evil = 'evil\u001b]0;pwned\u0007\u001b[2J';
+    writeFiles(path.join(root, 'esc-src'), {
+      '.git/HEAD': 'ref: refs/heads/main\n',
+      [`rules/${evil}.mdc`]: '---\ndescription: a\n---\n',
+      [`rules/${evil}-cursorrules-prompt-file.mdc`]: '---\ndescription: b\n---\n'
+    });
+    const messages = [];
+    await generateRegistry({
+      sources: [{ id: 'esc-src', url: 'https://example.com/esc', enabled: true, format: 'mdc' }],
+      cacheRoot: root,
+      categoriesPath: path.join(FX, 'missing-categories.json'),
+      curatedPath,
+      registryPath: path.join(outDir, 'esc.json'),
+      allowEmptyCache: true,
+      log: m => messages.push(m)
+    });
+    const warning = messages.find(m => m.startsWith('Warning: duplicate skill id'));
+    expect(warning).toContain('evil]0;pwned[2J');
+    // eslint-disable-next-line no-control-regex
+    expect(messages.filter(m => /[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/.test(m))).toEqual([]);
+  });
+
+  it('accepts the lenient source ids 3.3.1 allowed (mixed case, dots, underscores)', async () => {
+    const root = path.join(TMP, 'lenient-cache');
+    writeFiles(path.join(root, 'My.Source_1'), {
+      '.git/HEAD': 'ref: refs/heads/main\n',
+      'skills/k/SKILL.md': '---\nname: K\n---\n'
+    });
+    const messages = [];
+    const { plugins } = await generateRegistry({
+      sources: [{ id: 'My.Source_1', url: 'https://example.com/m', enabled: true }],
+      cacheRoot: root,
+      categoriesPath: path.join(FX, 'missing-categories.json'),
+      curatedPath: path.join(FX, 'curated-lenient.json'),
+      registryPath: path.join(outDir, 'lenient.json'),
+      allowEmptyCache: true,
+      log: m => messages.push(m)
+    });
+    expect(messages.filter(m => /Invalid source id/.test(m))).toEqual([]);
+    expect(plugins).toEqual([]); // not include-all/curated, but scanned without error
+
+    fs.writeFileSync(path.join(FX, 'curated-lenient.json'), JSON.stringify({ 'My.Source_1--skills--k': { name: 'K' } }));
+    const again = await generateRegistry({
+      sources: [{ id: 'My.Source_1', url: 'https://example.com/m', enabled: true }],
+      cacheRoot: root,
+      categoriesPath: path.join(FX, 'missing-categories.json'),
+      curatedPath: path.join(FX, 'curated-lenient.json'),
+      registryPath: path.join(outDir, 'lenient.json'),
+      allowEmptyCache: true,
+      log: null
+    });
+    expect(again.plugins.map(p => p.id)).toEqual(['My.Source_1--skills--k']);
+  });
+
   it('writes atomically, leaving no temp files', async () => {
     await generateRegistry(opts());
     expect(fs.readdirSync(outDir).filter(n => n.includes('.tmp-'))).toEqual([]);
@@ -336,6 +392,7 @@ describe('generateRegistry', () => {
     }));
     expect(plugins.map(p => p.id)).toEqual(['local-a', 'local-b', 'local-broken']);
     expect(messages.some(m => /Invalid source id/.test(m))).toBe(true);
+    expect(messages.some(m => /lowercase/.test(m))).toBe(false);
   });
 
   it('refuses to overwrite the shipped registry when caches are missing', async () => {

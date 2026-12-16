@@ -1,4 +1,5 @@
 const path = require('path');
+const crypto = require('crypto');
 const fs = require('fs-extra');
 const yaml = require('js-yaml');
 const chalk = require('chalk');
@@ -7,14 +8,25 @@ const {
   GLOBAL_SKILLS_DIR,
   LOCAL_PLUGIN_DIR,
   LOCAL_SKILLS_DIR,
-  LOCAL_PLUGINS_SRC_DIR
+  LOCAL_PLUGINS_SRC_DIR,
+  SCOPES_COLLIDE,
+  getCacheDir
 } = require('../core/paths');
-const { runGit } = require('../core/git');
-const { ensureSourceCache, mapWithConcurrency } = require('../core/sources');
+const { runGit, stripControlChars } = require('../core/git');
+const {
+  ensureSourceCache,
+  updateSourceCache,
+  isCachePopulated,
+  mapWithConcurrency,
+  renameWithRetry
+} = require('../core/sources');
 const { stripFrontmatter } = require('../core/skill-content');
 
 // How many missing source caches to clone at once before installing.
 const CLONE_CONCURRENCY = 4;
+
+// Error code for "the registry points at a path the source cache lacks".
+const SOURCE_MISSING = 'AG_SOURCE_MISSING';
 
 const CLACK_THEME = {
   prefix: {
@@ -47,6 +59,57 @@ function safeResolve(baseDir, targetName) {
   return resolvedTarget;
 }
 
+// Installed plugins are single folders directly inside the plugin and skills
+// dirs. Anything else (nested paths, '.', '..') could make uninstall delete
+// folders ag-plugin never created.
+function assertPluginId(id) {
+  if (typeof id !== 'string' || id === '' || id === '.' || id === '..' || /[\\/]/.test(id)) {
+    throw new Error(`Invalid plugin id '${stripControlChars(id)}': must be a single folder name (no '/', '\\', '.' or '..').`);
+  }
+}
+
+// True when `target` is `base` or below it (both already resolved).
+function isWithin(base, target) {
+  const relative = path.relative(base, target);
+  return relative === '' ||
+    (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+function missingSourceError(message) {
+  const err = new Error(message);
+  err.code = SOURCE_MISSING;
+  return err;
+}
+
+// Resolve `rel` inside `baseDir` so that symlinks can't escape it: the string
+// check of safeResolve(), plus the real path of every component but the last
+// must stay inside the real base. The last component is lstat'ed, never
+// followed. Resolves { real, stat }; a missing path rejects with SOURCE_MISSING.
+async function resolveInside(baseDir, rel, label) {
+  const lexical = safeResolve(baseDir, rel);
+  let realBase;
+  let realParent;
+  let stat;
+  try {
+    realBase = await fs.realpath(baseDir);
+    realParent = await fs.realpath(path.dirname(lexical));
+  } catch (err) {
+    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') throw missingSourceError(`${label} does not exist at ${lexical}`);
+    throw err;
+  }
+  if (!isWithin(realBase, realParent)) {
+    throw new Error(`Security Exception: '${rel}' resolves outside ${baseDir} through a symlink`);
+  }
+  const real = path.join(realParent, path.basename(lexical));
+  try {
+    stat = await fs.lstat(real);
+  } catch (err) {
+    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') throw missingSourceError(`${label} does not exist at ${lexical}`);
+    throw err;
+  }
+  return { real, stat };
+}
+
 function isInquirerCancel(err) {
   return err && (
     err.name === 'ExitPromptError' ||
@@ -76,11 +139,21 @@ async function runWithEscape(promptFn, config) {
   }
 }
 
+// Names of the temporary siblings installs create next to their targets:
+// `.<id>.ag-staging-<pid>-<rand>` (copy in progress) and `.<id>.ag-old-<pid>-<rand>`
+// (previous install set aside during the swap).
+const TRANSIENT_RE = /^\..+\.ag-(?:staging|old)-(\d+)-[0-9a-f]+$/;
+
+function transientPath(target, kind) {
+  const rand = crypto.randomBytes(4).toString('hex');
+  return path.join(path.dirname(target), `.${path.basename(target)}.ag-${kind}-${process.pid}-${rand}`);
+}
+
 async function getInstalledPlugins() {
   const readDirs = async (dir) => {
     if (!(await fs.pathExists(dir))) return [];
     const entries = await fs.readdir(dir, { withFileTypes: true });
-    return entries.filter(e => e.isDirectory()).map(e => e.name);
+    return entries.filter(e => e.isDirectory() && !TRANSIENT_RE.test(e.name)).map(e => e.name);
   };
 
   // PLUGIN_DIR is the canonical source of truth. SKILLS_DIR is a mirror
@@ -88,6 +161,13 @@ async function getInstalledPlugins() {
   // would cause stale entries to "linger" after a partial uninstall.
   const globalList = await readDirs(GLOBAL_PLUGIN_DIR);
   const localList = await readDirs(LOCAL_PLUGIN_DIR);
+
+  // Run from the home directory, the project dirs are the user dirs: the
+  // same folders must not be reported as installed in both scopes.
+  if (SCOPES_COLLIDE) {
+    const all = Array.from(new Set([...globalList, ...localList]));
+    return { all, global: all, local: [] };
+  }
 
   const allInstalled = Array.from(new Set([...globalList, ...localList]));
   return {
@@ -137,7 +217,10 @@ async function prepareSourceCaches(plugins) {
   const caches = new Map();
   await mapWithConcurrency([...urls], CLONE_CONCURRENCY, async ([source, url]) => {
     try {
-      caches.set(source, { dir: await ensureSourceCache({ id: source, url, name: source }) });
+      // `fresh`: cloned just now, so refreshing it can't help a missing path.
+      const fresh = !(await isCachePopulated(getCacheDir(source)));
+      const dir = await ensureSourceCache({ id: source, url, name: source });
+      caches.set(source, { dir, url, fresh });
     } catch (err) {
       caches.set(source, { error: err });
     }
@@ -145,9 +228,13 @@ async function prepareSourceCaches(plugins) {
   return caches;
 }
 
-function resolveSource(plugin, cache) {
+// Locate the skill's files and check them: { sourceDir } (a real directory)
+// or { sourceFile } (a regular file), both inside the real source base.
+async function resolveSource(plugin, cache) {
   if (!isRemote(plugin)) {
-    return { sourceDir: safeResolve(LOCAL_PLUGINS_SRC_DIR, plugin.id), sourceFile: null };
+    const { real, stat } = await resolveInside(LOCAL_PLUGINS_SRC_DIR, plugin.id, 'Source plugin directory');
+    if (!stat.isDirectory()) throw new Error(`Refusing to install '${plugin.id}': bundled plugin is not a directory`);
+    return { sourceDir: real, sourceFile: null };
   }
   if (!cache || cache.error) {
     throw (cache && cache.error) || new Error(`Source cache for '${plugin.source}' is unavailable`);
@@ -158,95 +245,176 @@ function resolveSource(plugin, cache) {
   //   - Single-file skill: a one-file rule like awesome-cursorrules' .mdc, at
   //     plugin.relativeSkillFile; installed inside a fresh skill folder.
   if (plugin.relativeSkillFile) {
-    return { sourceDir: null, sourceFile: safeResolve(cache.dir, plugin.relativeSkillFile) };
+    const { real, stat } = await resolveInside(cache.dir, plugin.relativeSkillFile, 'Source plugin file');
+    if (!stat.isFile()) {
+      throw new Error(`Refusing to install non-regular file from remote source: ${plugin.relativeSkillFile}`);
+    }
+    return { sourceDir: null, sourceFile: real };
   }
   if (plugin.relativeSkillDir) {
-    return { sourceDir: safeResolve(cache.dir, plugin.relativeSkillDir), sourceFile: null };
+    const { real, stat } = await resolveInside(cache.dir, plugin.relativeSkillDir, 'Source plugin directory');
+    if (!stat.isDirectory()) {
+      throw new Error(`Refusing to install from remote source: ${plugin.relativeSkillDir} is not a directory`);
+    }
+    return { sourceDir: real, sourceFile: null };
   }
   throw new Error(`Registry entry '${plugin.id}' has neither relativeSkillDir nor relativeSkillFile`);
 }
 
-async function installOne(plugin, { cache, basePluginDir, baseSkillDir }) {
-  const remote = isRemote(plugin);
-  const { sourceDir, sourceFile } = resolveSource(plugin, cache);
-  const skillTarget = safeResolve(baseSkillDir, plugin.id);
-  const pluginTarget = safeResolve(basePluginDir, plugin.id);
-
-  if (sourceDir && !(await fs.pathExists(sourceDir))) {
-    throw new Error(`Source plugin directory does not exist at ${sourceDir} for '${plugin.id}'`);
-  }
-  if (sourceFile) {
-    let stat = null;
-    try {
-      stat = await fs.lstat(sourceFile);
-    } catch (err) {
-      // reported below
-    }
-    if (!stat) throw new Error(`Source plugin file does not exist at ${sourceFile} for '${plugin.id}'`);
-    if (!stat.isFile()) {
-      throw new Error(`Refusing to install non-regular file from remote source: ${plugin.relativeSkillFile}`);
-    }
-  }
-
-  // Remove pre-existing directories, files, or symlinks to ensure clean & safe copying
-  for (const target of [skillTarget, pluginTarget]) {
-    try {
-      const exists = await fs.pathExists(target);
-      let isSym = false;
-      try {
-        const stat = await fs.lstat(target);
-        isSym = stat.isSymbolicLink();
-      } catch (statErr) {
-        // Target does not exist or cannot be stat'd
-      }
-      if (exists || isSym) {
-        await fs.remove(target);
-      }
-    } catch (cleanupErr) {
-      // Ignore cleanup failures; copying will attempt or fail safely
-    }
-  }
-
-  await fs.ensureDir(path.dirname(skillTarget));
-  await fs.ensureDir(path.dirname(pluginTarget));
-
-  // PLUGIN_DIR is the canonical "installed" marker (see getInstalledPlugins).
-  // Write SKILLS_DIR first so an interruption between the two leaves the user
-  // with "not installed" rather than "half installed, can't uninstall".
+// resolveSource(), but a path missing from an existing cache gets one
+// refresh of that source (fetch + reset, as `ag-plugin sync` does) and a
+// retry: upstream may have moved the skill since the cache was cloned.
+async function resolveSourceFresh(plugin, cache) {
   try {
-    if (sourceFile) {
-      const content = await fs.readFile(sourceFile, 'utf8');
-      const fileBasename = path.basename(sourceFile);
-      const skillMd = buildSingleFileSkillMd(plugin, content);
-      for (const target of [skillTarget, pluginTarget]) {
-        await fs.ensureDir(target);
-        await fs.writeFile(path.join(target, fileBasename), content);
-        await fs.writeFile(path.join(target, 'SKILL.md'), skillMd);
-      }
-      return;
-    }
-
-    // Untrusted remote sources: reject any symlinks before they hit the
-    // user's filesystem. A skill repo with `link -> ~/.ssh/id_rsa` would
-    // otherwise become a readable file in the plugins dir.
-    const copyOpts = {};
-    if (remote) {
-      copyOpts.filter = (src) => {
-        const stat = fs.lstatSync(src);
-        if (stat.isSymbolicLink()) {
-          throw new Error(`Refusing to copy symlink from remote source: ${path.relative(sourceDir, src) || src}`);
-        }
-        return true;
-      };
-    }
-    await fs.copy(sourceDir, skillTarget, copyOpts);
-    await fs.copy(sourceDir, pluginTarget, copyOpts);
+    return await resolveSource(plugin, cache);
   } catch (err) {
-    // Don't leave a half-copied skill behind for the runtime to load.
-    await fs.remove(skillTarget).catch(() => {});
-    await fs.remove(pluginTarget).catch(() => {});
+    if (err.code !== SOURCE_MISSING) throw err;
+    if (!isRemote(plugin)) throw new Error(`${err.message} for '${plugin.id}'`);
+    const hint = "Your copy of the source or the registry is out of date: run 'ag-plugin sync' and try again.";
+    if (cache.fresh) throw new Error(`${err.message} for '${plugin.id}'. ${hint}`);
+    if (!cache.refresh) {
+      cache.refresh = updateSourceCache({ id: plugin.source, url: cache.url, name: plugin.source })
+        .then(() => null, refreshErr => refreshErr);
+    }
+    const refreshErr = await cache.refresh;
+    try {
+      return await resolveSource(plugin, cache);
+    } catch (retryErr) {
+      if (retryErr.code !== SOURCE_MISSING) throw retryErr;
+      const why = refreshErr ? ` (updating source '${plugin.source}' failed: ${refreshErr.message.split('\n')[0]})` : '';
+      throw new Error(`${retryErr.message} for '${plugin.id}'${why}. ${hint}`);
+    }
+  }
+}
+
+// Walk the whole tree with lstat (never following links) before anything is
+// copied: a skill containing a symlink (`key -> ~/.ssh/id_rsa`) or a special
+// file is refused as a whole.
+async function assertPlainTree(root, remote) {
+  const from = remote ? 'remote source' : 'source';
+  const pending = [''];
+  while (pending.length > 0) {
+    const rel = pending.pop();
+    const entries = await fs.readdir(path.join(root, rel));
+    for (const name of entries) {
+      const childRel = rel ? path.join(rel, name) : name;
+      const stat = await fs.lstat(path.join(root, childRel));
+      const shown = childRel.split(path.sep).join('/');
+      if (stat.isSymbolicLink()) throw new Error(`Refusing to copy symlink from ${from}: ${shown}`);
+      if (stat.isDirectory()) pending.push(childRel);
+      else if (!stat.isFile()) throw new Error(`Refusing to copy special file from ${from}: ${shown}`);
+    }
+  }
+}
+
+// Install into every target or into none: each target is first written to a
+// staging sibling, then swapped in (previous install renamed aside, staged
+// copy renamed in, aside deleted). Any failure removes only the staging
+// copies and puts previous installs back, so a failed reinstall never
+// uninstalls anything. Targets are swapped in order; callers pass the
+// canonical PLUGIN_DIR marker last.
+async function installTransactional(targets, populate) {
+  const staged = [];
+  try {
+    for (const target of targets) {
+      await fs.ensureDir(path.dirname(target));
+      const staging = transientPath(target, 'staging');
+      staged.push({ target, staging, aside: null });
+      await populate(staging);
+    }
+  } catch (err) {
+    await Promise.all(staged.map(s => fs.remove(s.staging).catch(() => {})));
     throw err;
   }
+
+  const swapped = [];
+  try {
+    for (const entry of staged) {
+      if (await pathPresent(entry.target)) {
+        const aside = transientPath(entry.target, 'old');
+        await renameWithRetry(entry.target, aside);
+        entry.aside = aside;
+      }
+      try {
+        await renameWithRetry(entry.staging, entry.target);
+      } catch (err) {
+        if (entry.aside) await renameWithRetry(entry.aside, entry.target).catch(() => {});
+        entry.aside = null;
+        throw err;
+      }
+      swapped.push(entry);
+    }
+  } catch (err) {
+    for (const entry of swapped.reverse()) {
+      await fs.remove(entry.target).catch(() => {});
+      if (entry.aside) await renameWithRetry(entry.aside, entry.target).catch(() => {});
+    }
+    await Promise.all(staged.map(s => fs.remove(s.staging).catch(() => {})));
+    throw err;
+  }
+  await Promise.all(staged.map(s => (s.aside ? fs.remove(s.aside).catch(() => {}) : null)));
+}
+
+// Remove staging/aside siblings left behind by installs that died midway.
+async function sweepTransient(dir) {
+  let names;
+  try {
+    names = await fs.readdir(dir);
+  } catch (err) {
+    return;
+  }
+  await Promise.all(names.map(async (name) => {
+    const match = TRANSIENT_RE.exec(name);
+    if (!match) return;
+    const pid = Number(match[1]);
+    if (pid === process.pid || isPidAlive(pid)) return;
+    await fs.remove(path.join(dir, name)).catch(() => {});
+  }));
+}
+
+function isPidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+async function installOne(plugin, { cache, basePluginDir, baseSkillDir }) {
+  assertPluginId(plugin.id);
+  const remote = isRemote(plugin);
+  const skillTarget = path.join(path.resolve(baseSkillDir), plugin.id);
+  const pluginTarget = path.join(path.resolve(basePluginDir), plugin.id);
+  const { sourceDir, sourceFile } = await resolveSourceFresh(plugin, cache);
+
+  let populate;
+  if (sourceFile) {
+    const content = await fs.readFile(sourceFile, 'utf8');
+    const fileBasename = path.basename(sourceFile);
+    const skillMd = buildSingleFileSkillMd(plugin, content);
+    populate = async (dest) => {
+      await fs.ensureDir(dest);
+      await fs.writeFile(path.join(dest, fileBasename), content);
+      await fs.writeFile(path.join(dest, 'SKILL.md'), skillMd);
+    };
+  } else {
+    await assertPlainTree(sourceDir, remote);
+    // The filter re-checks during the copy in case the tree changed since.
+    const copyOpts = {
+      filter: (src) => {
+        if (fs.lstatSync(src).isSymbolicLink()) {
+          throw new Error(`Refusing to copy symlink from ${remote ? 'remote ' : ''}source: ${path.relative(sourceDir, src) || src}`);
+        }
+        return true;
+      }
+    };
+    populate = dest => fs.copy(sourceDir, dest, copyOpts);
+  }
+
+  // PLUGIN_DIR is the canonical "installed" marker (see getInstalledPlugins)
+  // and is swapped in last.
+  await installTransactional([skillTarget, pluginTarget], populate);
 }
 
 // Install registry entries by id into the given scope ('user' = global,
@@ -268,12 +436,14 @@ async function installPluginsCore(selectedIds, registry, scope) {
   }
 
   const ids = [...new Set(selectedIds)];
+  await sweepTransient(baseSkillDir);
+  await sweepTransient(basePluginDir);
   const caches = await prepareSourceCaches(ids.map(id => byId.get(id)).filter(Boolean));
 
   for (const id of ids) {
     const plugin = byId.get(id);
     if (!plugin) {
-      results.fail.push(`${id}: Unknown plugin id`);
+      results.fail.push(stripControlChars(`${id}: Unknown plugin id`));
       results.failedIds.push(id);
       continue;
     }
@@ -283,7 +453,8 @@ async function installPluginsCore(selectedIds, registry, scope) {
       results.success.push(label);
       results.installedIds.push(id);
     } catch (err) {
-      results.fail.push(`${label}: ${err.message}`);
+      // Messages can carry upstream-controlled paths: no terminal escapes.
+      results.fail.push(stripControlChars(`${label}: ${err.message}`));
       results.failedIds.push(id);
     }
   }
@@ -291,24 +462,24 @@ async function installPluginsCore(selectedIds, registry, scope) {
   return results;
 }
 
-// Remove an installed plugin from the given scope. Resolves true if anything
-// existed and was removed. SKILLS_DIR goes first and the canonical PLUGIN_DIR
-// marker last, so an interruption leaves it listed (and uninstallable).
+// Remove an installed plugin from the given scope. Resolves true if it was
+// installed (canonical PLUGIN_DIR marker present) and has been removed.
+// Folders that only exist in SKILLS_DIR were not installed by ag-plugin (the
+// runtime dir is shared with other tools) and are left alone. SKILLS_DIR goes
+// first and the marker last, so an interruption leaves it listed (and
+// uninstallable). Throws on ids that are not a single folder name.
 async function uninstallPlugin(id, scope) {
+  assertPluginId(id);
   const basePluginDir = scope === 'user' ? GLOBAL_PLUGIN_DIR : LOCAL_PLUGIN_DIR;
   const baseSkillDir = scope === 'user' ? GLOBAL_SKILLS_DIR : LOCAL_SKILLS_DIR;
 
-  const skillTarget = safeResolve(baseSkillDir, id);
-  const pluginTarget = safeResolve(basePluginDir, id);
+  const skillTarget = path.join(path.resolve(baseSkillDir), id);
+  const pluginTarget = path.join(path.resolve(basePluginDir), id);
 
-  let removed = false;
-  for (const target of [skillTarget, pluginTarget]) {
-    if (await pathPresent(target)) {
-      await fs.remove(target);
-      removed = true;
-    }
-  }
-  return removed;
+  if (!(await pathPresent(pluginTarget))) return false;
+  if (await pathPresent(skillTarget)) await fs.remove(skillTarget);
+  await fs.remove(pluginTarget);
+  return true;
 }
 
 module.exports = {

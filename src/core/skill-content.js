@@ -3,7 +3,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { CACHE_SOURCES_DIR, LOCAL_PLUGINS_SRC_DIR } = require('./paths');
+const { CACHE_SOURCES_DIR, LOCAL_PLUGINS_SRC_DIR, SOURCE_ID_RE } = require('./paths');
 
 function safeJoin(baseDir, rel) {
   const base = path.resolve(baseDir);
@@ -13,6 +13,35 @@ function safeJoin(baseDir, rel) {
     throw new Error(`Path '${rel}' escapes '${baseDir}'`);
   }
   return target;
+}
+
+// True when `target` is `base` or below it (both already resolved).
+function isWithin(base, target) {
+  const relative = path.relative(base, target);
+  return relative === '' ||
+    (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+// safeJoin() only compares strings. Upstream repos are untrusted and may
+// contain symlinked directories (`link -> /etc`), so also resolve the real
+// path of everything but the last component and require it to stay inside
+// the real base. The last component is returned unresolved: callers lstat it
+// and refuse symlinks. Throws when missing or escaping.
+function resolveInside(baseDir, rel) {
+  const lexical = safeJoin(baseDir, rel);
+  const realBase = fs.realpathSync(baseDir);
+  const realParent = fs.realpathSync(path.dirname(lexical));
+  if (!isWithin(realBase, realParent)) {
+    throw new Error(`Path '${rel}' escapes '${baseDir}' through a symlink`);
+  }
+  return path.join(realParent, path.basename(lexical));
+}
+
+// A real (non-symlink) directory inside baseDir.
+function dirInside(baseDir, rel) {
+  const dir = resolveInside(baseDir, rel);
+  if (!fs.lstatSync(dir).isDirectory()) throw new Error(`'${rel}' is not a directory`);
+  return dir;
 }
 
 // Absolute path to the skill's SKILL.md (folder skills) or .mdc file
@@ -26,13 +55,14 @@ function getSkillMarkdownPath(plugin, opts = {}) {
   try {
     let file;
     if (!plugin.source || plugin.source === 'local') {
-      file = path.join(safeJoin(localPluginsDir, plugin.id), 'SKILL.md');
+      file = path.join(dirInside(localPluginsDir, plugin.id), 'SKILL.md');
     } else {
-      const cacheDir = safeJoin(cacheRoot, plugin.source);
+      if (typeof plugin.source !== 'string' || !SOURCE_ID_RE.test(plugin.source)) return null;
+      const cacheDir = path.join(cacheRoot, plugin.source);
       if (plugin.relativeSkillFile) {
-        file = safeJoin(cacheDir, plugin.relativeSkillFile);
+        file = resolveInside(cacheDir, plugin.relativeSkillFile);
       } else if (plugin.relativeSkillDir) {
-        file = path.join(safeJoin(cacheDir, plugin.relativeSkillDir), 'SKILL.md');
+        file = path.join(dirInside(cacheDir, plugin.relativeSkillDir), 'SKILL.md');
       } else {
         return null;
       }

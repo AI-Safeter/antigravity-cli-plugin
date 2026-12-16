@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, vi, beforeAll, afterAll, afterEach } from 'vitest';
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -12,12 +12,17 @@ const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-installer-'));
 process.env.AG_PLUGIN_HOME = path.join(TMP, 'home');
 process.env.AG_PLUGIN_SKILLS_DIR = path.join(TMP, 'skills');
 
+const fsExtra = require('fs-extra');
 const paths = require('../core/paths');
 const git = require('../core/git');
+const sources = require('../core/sources');
 const installer = require('./installer');
 const { safeResolve, installPluginsCore, uninstallPlugin, getInstalledPlugins, runGit } = installer;
 
 afterAll(() => fs.rmSync(TMP, { recursive: true, force: true }));
+afterEach(() => vi.restoreAllMocks());
+
+const posixOnly = process.platform === 'win32' ? it.skip : it;
 
 describe('installer.js', () => {
   describe('safeResolve', () => {
@@ -90,46 +95,6 @@ describe('installer.js', () => {
     });
   });
 
-  describe('installPluginsCore', () => {
-    it('should check for and remove pre-existing symlinks at destination paths before copying', async () => {
-      const fs = require('fs-extra');
-
-      // Mock fs.pathExists to return true
-      const pathExistsSpy = vi.spyOn(fs, 'pathExists').mockImplementation(async (p) => {
-        if (p.includes('plugins/my-test-id')) return true; // sourceDir exists
-        return true; // target exists
-      });
-
-      // Mock fs.lstat to return a simulated symlink stat
-      const lstatSpy = vi.spyOn(fs, 'lstat').mockImplementation(async (p) => {
-        return {
-          isSymbolicLink: () => true
-        };
-      });
-
-      // Mock fs.remove to succeed
-      const removeSpy = vi.spyOn(fs, 'remove').mockResolvedValue(undefined);
-
-      // Mock fs.ensureDir and fs.copy to succeed
-      const ensureDirSpy = vi.spyOn(fs, 'ensureDir').mockResolvedValue(undefined);
-      const copySpy = vi.spyOn(fs, 'copy').mockResolvedValue(undefined);
-
-      const registry = [{ id: 'my-test-id', name: 'Test Plugin' }];
-      const result = await installPluginsCore(['my-test-id'], registry, 'project');
-
-      expect(lstatSpy).toHaveBeenCalled();
-      expect(removeSpy).toHaveBeenCalled();
-      expect(copySpy).toHaveBeenCalled();
-      expect(result.success).toContain('Test Plugin');
-
-      // Restore spies
-      pathExistsSpy.mockRestore();
-      lstatSpy.mockRestore();
-      removeSpy.mockRestore();
-      ensureDirSpy.mockRestore();
-      copySpy.mockRestore();
-    });
-  });
 });
 
 describe('installer.js (sandboxed filesystem)', () => {
@@ -292,11 +257,15 @@ describe('installer.js (sandboxed filesystem)', () => {
   it('blocks path traversal from registry entries', async () => {
     const registry = [
       { id: 'folder-src--escape', name: 'Escape', source: 'folder-src', relativeSkillDir: '../../../..' },
-      { id: '../outside', name: 'Outside', source: 'local' }
+      { id: '../outside', name: 'Outside', source: 'local' },
+      { id: 'nested/id', name: 'Nested', source: 'folder-src', relativeSkillDir: 'skills/good' }
     ];
-    const result = await installPluginsCore(['folder-src--escape', '../outside'], registry, 'user');
-    expect(result.failedIds).toEqual(['folder-src--escape', '../outside']);
-    expect(result.fail.every(f => f.includes('Path traversal attempt blocked'))).toBe(true);
+    const result = await installPluginsCore(['folder-src--escape', '../outside', 'nested/id'], registry, 'user');
+    expect(result.failedIds).toEqual(['folder-src--escape', '../outside', 'nested/id']);
+    expect(result.fail[0]).toMatch(/Path traversal attempt blocked/);
+    expect(result.fail[1]).toMatch(/^Outside: Invalid plugin id '..\/outside'/);
+    expect(result.fail[2]).toMatch(/^Nested: Invalid plugin id 'nested\/id'/);
+    expect(present(path.join(paths.GLOBAL_PLUGIN_DIR, 'nested'))).toBe(false);
   });
 
   it('clones a missing source cache atomically before installing', async () => {
@@ -334,13 +303,263 @@ describe('installer.js (sandboxed filesystem)', () => {
     expect(present(path.join(paths.GLOBAL_SKILLS_DIR, 'folder-src--skills--good'))).toBe(false);
     expect((await getInstalledPlugins()).global).not.toContain('folder-src--skills--good');
     expect(await uninstallPlugin('folder-src--skills--good', 'user')).toBe(false);
+  });
 
-    // A dangling symlink left in SKILLS_DIR still counts and is removed.
-    fs.mkdirSync(paths.GLOBAL_SKILLS_DIR, { recursive: true });
+  it('uninstallPlugin leaves runtime-dir folders it never installed alone', async () => {
+    // Another tool's skill, and a stray link, in the shared runtime dir.
+    writeFiles(path.join(paths.GLOBAL_SKILLS_DIR, 'team-skill'), {
+      'SKILL.md': 'theirs',
+      'references/r.md': 'theirs too'
+    });
     fs.symlinkSync(path.join(TMP, 'nowhere'), path.join(paths.GLOBAL_SKILLS_DIR, 'dangling'));
-    expect(await uninstallPlugin('dangling', 'user')).toBe(true);
-    expect(present(path.join(paths.GLOBAL_SKILLS_DIR, 'dangling'))).toBe(false);
+    expect(await uninstallPlugin('team-skill', 'user')).toBe(false);
+    expect(await uninstallPlugin('dangling', 'user')).toBe(false);
+    expect(fs.readFileSync(path.join(paths.GLOBAL_SKILLS_DIR, 'team-skill', 'SKILL.md'), 'utf8')).toBe('theirs');
+    expect(present(path.join(paths.GLOBAL_SKILLS_DIR, 'dangling'))).toBe(true);
+  });
 
-    await expect(uninstallPlugin('../escape', 'user')).rejects.toThrow(/Path traversal/);
+  it('uninstallPlugin refuses ids that are not a single folder name', async () => {
+    fs.mkdirSync(path.join(paths.GLOBAL_PLUGIN_DIR, 'team-skill', 'references'), { recursive: true });
+    for (const id of ['team-skill/references', 'team-skill\\references', '..', '.', '', '../escape', '/abs', undefined]) {
+      await expect(uninstallPlugin(id, 'user')).rejects.toThrow(/Invalid plugin id/);
+    }
+    expect(present(path.join(paths.GLOBAL_PLUGIN_DIR, 'team-skill', 'references'))).toBe(true);
+    expect(present(path.join(paths.GLOBAL_SKILLS_DIR, 'team-skill', 'references'))).toBe(true);
+    fs.rmSync(path.join(paths.GLOBAL_PLUGIN_DIR, 'team-skill'), { recursive: true });
+  });
+
+  it('replaces a pre-existing symlink at a target without following it', async () => {
+    const outside = path.join(TMP, 'outside-target');
+    writeFiles(outside, { 'precious.txt': 'keep me' });
+    fs.mkdirSync(paths.GLOBAL_SKILLS_DIR, { recursive: true });
+    const id = 'folder-src--skills--good';
+    fs.rmSync(path.join(paths.GLOBAL_SKILLS_DIR, id), { recursive: true, force: true });
+    fs.symlinkSync(outside, path.join(paths.GLOBAL_SKILLS_DIR, id));
+    const registry = [{ id, name: 'Good', source: 'folder-src', relativeSkillDir: 'skills/good' }];
+    expect((await installPluginsCore([id], registry, 'user')).installedIds).toEqual([id]);
+    expect(fs.lstatSync(path.join(paths.GLOBAL_SKILLS_DIR, id)).isDirectory()).toBe(true);
+    expect(fs.readdirSync(outside)).toEqual(['precious.txt']);
+    expect(fs.readFileSync(path.join(outside, 'precious.txt'), 'utf8')).toBe('keep me');
+  });
+});
+
+describe('installer.js (transactional installs)', () => {
+  const present = (p) => { try { fs.lstatSync(p); return true; } catch (e) { return false; } };
+  const leftovers = () => [paths.GLOBAL_SKILLS_DIR, paths.GLOBAL_PLUGIN_DIR]
+    .flatMap(dir => (fs.existsSync(dir) ? fs.readdirSync(dir) : []))
+    .filter(n => n.includes('.ag-staging-') || n.includes('.ag-old-'));
+  const CACHE = () => paths.getCacheDir('tx-src');
+  const ID = 'tx-src--skills--s';
+  const REGISTRY = [{ id: ID, name: 'S', source: 'tx-src', relativeSkillDir: 'skills/s' }];
+  const installed = (base) => fs.readFileSync(path.join(base, ID, 'SKILL.md'), 'utf8');
+
+  function writeFiles(root, files) {
+    for (const [rel, content] of Object.entries(files)) {
+      const file = path.join(root, rel);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, content);
+    }
+  }
+
+  beforeAll(async () => {
+    writeFiles(CACHE(), { '.git/HEAD': 'ref: refs/heads/main\n', 'skills/s/SKILL.md': 'v1', 'skills/s/a/b.txt': 'b' });
+    const result = await installPluginsCore([ID], REGISTRY, 'user');
+    expect(result.installedIds).toEqual([ID]);
+  });
+
+  it('keeps the previous install when a reinstall is refused', async () => {
+    fs.writeFileSync(path.join(CACHE(), 'skills', 's', 'SKILL.md'), 'v2');
+    fs.writeFileSync(path.join(TMP, 'secret2.txt'), 'secret');
+    const link = path.join(CACHE(), 'skills', 's', 'a', 'z-link');
+    fs.symlinkSync(path.join(TMP, 'secret2.txt'), link);
+    const copySpy = vi.spyOn(fsExtra, 'copy');
+    try {
+      const result = await installPluginsCore([ID], REGISTRY, 'user');
+      expect(result.fail).toEqual(['S: Refusing to copy symlink from remote source: a/z-link']);
+      expect(copySpy).not.toHaveBeenCalled(); // refused by the pre-scan, before any copy
+    } finally {
+      fs.unlinkSync(link);
+    }
+    expect(installed(paths.GLOBAL_SKILLS_DIR)).toBe('v1');
+    expect(installed(paths.GLOBAL_PLUGIN_DIR)).toBe('v1');
+    expect(leftovers()).toEqual([]);
+  });
+
+  it('keeps the previous install when copying the second target fails', async () => {
+    fs.writeFileSync(path.join(CACHE(), 'skills', 's', 'SKILL.md'), 'v3');
+    const realCopy = fsExtra.copy;
+    let calls = 0;
+    vi.spyOn(fsExtra, 'copy').mockImplementation(async (src, dest, opts) => {
+      if (++calls === 2) {
+        await realCopy(src, dest, opts); // leave a full partial behind...
+        throw new Error('ENOSPC: simulated');
+      }
+      return realCopy(src, dest, opts);
+    });
+    const result = await installPluginsCore([ID], REGISTRY, 'user');
+    expect(result.fail).toEqual(['S: ENOSPC: simulated']);
+    expect(installed(paths.GLOBAL_SKILLS_DIR)).toBe('v1');
+    expect(installed(paths.GLOBAL_PLUGIN_DIR)).toBe('v1');
+    expect(leftovers()).toEqual([]);
+  });
+
+  it('rolls back the first target when the second swap fails', async () => {
+    const realRename = fsExtra.rename;
+    const pluginTarget = path.join(paths.GLOBAL_PLUGIN_DIR, ID);
+    vi.spyOn(fsExtra, 'rename').mockImplementation(async (from, to) => {
+      if (to === pluginTarget && String(from).includes('.ag-staging-')) {
+        throw Object.assign(new Error('EIO: simulated rename'), { code: 'EIO' });
+      }
+      return realRename(from, to);
+    });
+    const result = await installPluginsCore([ID], REGISTRY, 'user');
+    expect(result.fail).toEqual(['S: EIO: simulated rename']);
+    expect(installed(paths.GLOBAL_SKILLS_DIR)).toBe('v1');
+    expect(installed(paths.GLOBAL_PLUGIN_DIR)).toBe('v1');
+    expect(leftovers()).toEqual([]);
+  });
+
+  it('a successful reinstall replaces both targets and leaves nothing behind', async () => {
+    fs.writeFileSync(path.join(CACHE(), 'skills', 's', 'SKILL.md'), 'v4');
+    fs.rmSync(path.join(CACHE(), 'skills', 's', 'a'), { recursive: true });
+    expect((await installPluginsCore([ID], REGISTRY, 'user')).installedIds).toEqual([ID]);
+    for (const base of [paths.GLOBAL_SKILLS_DIR, paths.GLOBAL_PLUGIN_DIR]) {
+      expect(installed(base)).toBe('v4');
+      expect(present(path.join(base, ID, 'a'))).toBe(false);
+    }
+    expect(leftovers()).toEqual([]);
+  });
+
+  it('refuses a symlink deep in a fresh install and writes no files at all', async () => {
+    const files = {};
+    for (let i = 0; i < 40; i++) files[`skills/big/d${i}/f.txt`] = `file ${i}`;
+    writeFiles(CACHE(), { 'skills/big/SKILL.md': 'big', ...files });
+    fs.symlinkSync('/etc', path.join(CACHE(), 'skills', 'big', 'd39', 'etc'));
+    const registry = [{ id: 'tx-src--big', name: 'Big', source: 'tx-src', relativeSkillDir: 'skills/big' }];
+    const result = await installPluginsCore(['tx-src--big'], registry, 'user');
+    expect(result.fail).toEqual(['Big: Refusing to copy symlink from remote source: d39/etc']);
+    expect(present(path.join(paths.GLOBAL_SKILLS_DIR, 'tx-src--big'))).toBe(false);
+    expect(present(path.join(paths.GLOBAL_PLUGIN_DIR, 'tx-src--big'))).toBe(false);
+    expect(leftovers()).toEqual([]);
+  });
+
+  posixOnly('refuses special files (FIFOs) in a skill', async () => {
+    writeFiles(CACHE(), { 'skills/fifo/SKILL.md': 'fifo' });
+    execFileSync('mkfifo', [path.join(CACHE(), 'skills', 'fifo', 'pipe')]);
+    const registry = [{ id: 'tx-src--fifo', name: 'Fifo', source: 'tx-src', relativeSkillDir: 'skills/fifo' }];
+    const result = await installPluginsCore(['tx-src--fifo'], registry, 'user');
+    expect(result.fail).toEqual(['Fifo: Refusing to copy special file from remote source: pipe']);
+    expect(present(path.join(paths.GLOBAL_PLUGIN_DIR, 'tx-src--fifo'))).toBe(false);
+  });
+
+  it('sweeps staging dirs of dead processes and hides them from getInstalledPlugins', async () => {
+    const stale = path.join(paths.GLOBAL_PLUGIN_DIR, `.${ID}.ag-staging-2147483646-deadbeef`);
+    fs.mkdirSync(stale, { recursive: true });
+    expect((await getInstalledPlugins()).global).not.toContain(path.basename(stale));
+    await installPluginsCore([ID], REGISTRY, 'user');
+    expect(present(stale)).toBe(false);
+  });
+
+  it('refuses symlinked parent directories that escape the source cache', async () => {
+    const secretDir = path.join(TMP, 'secret-dir');
+    writeFiles(secretDir, { 'gh/SKILL.md': 'stolen', 'gh/hosts.yml': 'oauth_token: x', 'r.mdc': 'stolen rule' });
+    fs.symlinkSync(secretDir, path.join(CACHE(), 'link'));
+    const registry = [
+      { id: 'tx-src--link--gh', name: 'Gh', source: 'tx-src', relativeSkillDir: 'link/gh' },
+      { id: 'tx-src--link--r', name: 'R', source: 'tx-src', relativeSkillFile: 'link/r.mdc' }
+    ];
+    const result = await installPluginsCore(registry.map(p => p.id), registry, 'user');
+    expect(result.installedIds).toEqual([]);
+    expect(result.fail[0]).toMatch(/^Gh: Security Exception: 'link\/gh' resolves outside .* through a symlink$/);
+    expect(result.fail[1]).toMatch(/^R: Security Exception: 'link\/r.mdc' resolves outside/);
+    for (const p of registry) {
+      expect(present(path.join(paths.GLOBAL_SKILLS_DIR, p.id))).toBe(false);
+      expect(present(path.join(paths.GLOBAL_PLUGIN_DIR, p.id))).toBe(false);
+    }
+  });
+
+  it('still installs from a cache whose own directory is a symlink', async () => {
+    const elsewhere = path.join(TMP, 'moved-cache');
+    writeFiles(elsewhere, { '.git/HEAD': 'ref: refs/heads/main\n', 'skills/m/SKILL.md': 'moved' });
+    fs.symlinkSync(elsewhere, paths.getCacheDir('moved-src'));
+    const registry = [{ id: 'moved-src--skills--m', name: 'M', source: 'moved-src', relativeSkillDir: 'skills/m' }];
+    expect((await installPluginsCore(['moved-src--skills--m'], registry, 'user')).fail).toEqual([]);
+    expect(fs.readFileSync(path.join(paths.GLOBAL_PLUGIN_DIR, 'moved-src--skills--m', 'SKILL.md'), 'utf8')).toBe('moved');
+  });
+});
+
+describe('installer.js (stale source caches)', () => {
+  const GIT_ENV = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'test',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'test',
+    GIT_COMMITTER_EMAIL: 'test@example.com'
+  };
+  const run = (args, cwd) => execFileSync('git', args, { cwd, env: GIT_ENV, stdio: 'pipe' });
+
+  it('updates a populated cache once when a skill moved upstream, then retries', async () => {
+    const work = path.join(TMP, 'work', 'moving');
+    const bare = path.join(TMP, 'upstream', 'moving.git');
+    fs.mkdirSync(path.join(work, 'old', 'skill'), { recursive: true });
+    fs.writeFileSync(path.join(work, 'old', 'skill', 'SKILL.md'), 'before the move');
+    run(['init', '-q', '-b', 'main'], work);
+    run(['add', '-A'], work);
+    run(['commit', '-q', '-m', 'init'], work);
+    run(['clone', '-q', '--bare', work, bare]);
+    run(['remote', 'add', 'origin', bare], work);
+    const url = pathToFileURL(bare).href;
+    await sources.ensureSourceCache({ id: 'moving', url });
+
+    // Upstream moves the skill; the registry (rebuilt elsewhere) points at the new path.
+    fs.mkdirSync(path.join(work, 'skills'), { recursive: true });
+    run(['mv', 'old/skill', 'skills/skill'], work);
+    run(['commit', '-q', '-m', 'move'], work);
+    run(['push', '-q', 'origin', 'main'], work);
+
+    const registry = [
+      { id: 'moving--skills--skill', name: 'Moved', repository: url, source: 'moving', relativeSkillDir: 'skills/skill' },
+      { id: 'moving--gone', name: 'Gone', repository: url, source: 'moving', relativeSkillDir: 'skills/gone' },
+      { id: 'moving--gone-too', name: 'GoneToo', repository: url, source: 'moving', relativeSkillFile: 'rules/gone.mdc' }
+    ];
+    const calls = [];
+    const real = git.runGitAsync;
+    vi.spyOn(git, 'runGitAsync').mockImplementation((args, opts) => {
+      calls.push(args[0]);
+      return real(args, opts);
+    });
+    const result = await installPluginsCore(registry.map(p => p.id), registry, 'user');
+    expect(result.installedIds).toEqual(['moving--skills--skill']);
+    expect(fs.readFileSync(path.join(paths.GLOBAL_PLUGIN_DIR, 'moving--skills--skill', 'SKILL.md'), 'utf8')).toBe('before the move');
+    expect(calls.filter(c => c === 'fetch')).toHaveLength(1); // one refresh per source
+    expect(result.fail[0]).toMatch(/^Gone: Source plugin directory does not exist at .* for 'moving--gone'\. .*run 'ag-plugin sync'/);
+    expect(result.fail[1]).toMatch(/^GoneToo: Source plugin file does not exist at .*run 'ag-plugin sync'/);
+  });
+
+  it('mentions a failed refresh in the error', async () => {
+    const cache = paths.getCacheDir('offline-src');
+    fs.mkdirSync(path.join(cache, '.git'), { recursive: true });
+    const registry = [{ id: 'offline-src--x', name: 'X', repository: 'ext::nope', source: 'offline-src', relativeSkillDir: 'x' }];
+    const result = await installPluginsCore(['offline-src--x'], registry, 'user');
+    expect(result.fail[0]).toMatch(/\(updating source 'offline-src' failed: Invalid URL .*\)\. .*run 'ag-plugin sync'/);
+  });
+});
+
+describe('getInstalledPlugins when the scopes collide', () => {
+  it('reports everything as global when run from the home directory', () => {
+    const home = path.join(TMP, 'collide-home');
+    const agHome = path.join(home, '.antigravity');
+    for (const id of ['one', 'two']) fs.mkdirSync(path.join(agHome, 'plugins', id), { recursive: true });
+    const script = `
+      const installer = require(${JSON.stringify(require.resolve('./installer'))});
+      const { SCOPES_COLLIDE } = require(${JSON.stringify(require.resolve('../core/paths'))});
+      installer.getInstalledPlugins().then(r => process.stdout.write(JSON.stringify({ SCOPES_COLLIDE, ...r })));
+    `;
+    const env = { ...process.env, AG_PLUGIN_HOME: agHome, AG_PLUGIN_SKILLS_DIR: path.join(home, 'skills') };
+    const out = JSON.parse(execFileSync(process.execPath, ['-e', script], { cwd: home, env }).toString());
+    expect(out.SCOPES_COLLIDE).toBe(true);
+    expect(out.global.sort()).toEqual(['one', 'two']);
+    expect(out.all.sort()).toEqual(['one', 'two']);
+    expect(out.local).toEqual([]);
   });
 });
