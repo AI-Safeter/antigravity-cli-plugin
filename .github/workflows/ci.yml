@@ -1,0 +1,155 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Cancel an in-progress run when a newer commit lands on the same branch or PR.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: Test (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # 20.19.0 is the minimum in package.json "engines": the CLI require()s
+        # ESM-only dependencies (@clack/prompts, @inquirer/prompts), which needs
+        # require(esm) support (Node 20.19+ / 22.12+). Vitest 4 needs it too.
+        node-version: ['20.19.0', '22.x', '24.x']
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      # Tests create throwaway git repositories; give git an identity so
+      # commits inside them work on a fresh runner.
+      - name: Configure git
+        run: |
+          git config --global user.name "ci"
+          git config --global user.email "ci@users.noreply.github.com"
+          git config --global init.defaultBranch main
+
+      - run: npm ci
+      - run: npm test
+      - run: npm run validate
+
+  package:
+    name: Package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      NO_COLOR: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+
+      - run: npm ci
+
+      - name: Check published file list
+        run: |
+          npm pack --dry-run --json > "$RUNNER_TEMP/pack.json"
+          node - "$RUNNER_TEMP/pack.json" <<'EOF'
+          const fs = require('fs');
+          const path = require('path');
+          const pkg = require('./package.json');
+          const files = new Set(JSON.parse(fs.readFileSync(process.argv[2], 'utf8'))[0].files.map(f => f.path));
+          const errors = [];
+
+          for (const f of files) {
+            if (/\.test\.js$/.test(f)) errors.push(`test file would be published: ${f}`);
+            if (/(^|\/)(node_modules|\.github|coverage)\//.test(f)) errors.push(`unexpected file would be published: ${f}`);
+          }
+
+          const required = [
+            ...Object.values(pkg.bin || {}), pkg.main,
+            'registry.json', 'sources.json', 'categories.json', 'curated-skills.json',
+            'scripts/update-registry.js', 'README.md', 'CHANGELOG.md', 'LICENSE'
+          ].map(p => path.posix.normalize(p));
+          for (const f of required) if (!files.has(f)) errors.push(`required file missing from package: ${f}`);
+
+          for (const d of fs.readdirSync('plugins', { withFileTypes: true })) {
+            if (d.isDirectory() && !files.has(`plugins/${d.name}/SKILL.md`)) errors.push(`bundled skill missing from package: plugins/${d.name}/SKILL.md`);
+          }
+
+          // Every relative require() in a published module must resolve to a published file.
+          for (const f of files) {
+            if (!f.endsWith('.js') || f.endsWith('.test.js') || !fs.existsSync(f)) continue;
+            const src = fs.readFileSync(f, 'utf8');
+            for (const m of src.matchAll(/require\(\s*['"](\.{1,2}\/[^'"]+)['"]\s*\)/g)) {
+              const base = path.posix.join(path.posix.dirname(f), m[1]);
+              const hit = ['', '.js', '.json', '/index.js'].some(ext => files.has(path.posix.normalize(base + ext)));
+              if (!hit) errors.push(`${f} requires '${m[1]}', which is not published`);
+            }
+          }
+
+          console.log(`${files.size} files would be published.`);
+          if (errors.length) {
+            for (const e of errors) console.error(`::error::${e}`);
+            process.exit(1);
+          }
+          EOF
+          npm pack --dry-run 2>&1 | grep -v ' plugins/' || true
+
+      - name: Smoke-test the packed CLI
+        run: |
+          tarball="$(npm pack --silent)"
+          npm install --global "./$tarball"
+
+          sandbox="$RUNNER_TEMP/smoke"
+          export AG_PLUGIN_HOME="$sandbox/home"
+          export AG_PLUGIN_SKILLS_DIR="$sandbox/runtime-skills"
+          mkdir -p "$sandbox/project"
+          id="$(node -p "require('./registry.json').plugins.find(p => p.source === 'local').id")"
+          version="$(node -p "require('./package.json').version")"
+          cd "$sandbox/project"
+
+          ag-plugin --version | grep -F "$version"
+          ag-plugin help > /dev/null
+
+          # No arguments and no TTY: print help, exit 2.
+          status=0; ag-plugin < /dev/null > /dev/null 2>&1 || status=$?
+          test "$status" -eq 2
+
+          ag-plugin list --json | node -e "JSON.parse(require('fs').readFileSync(0, 'utf8'))"
+          ag-plugin info "$id" --json | node -e "JSON.parse(require('fs').readFileSync(0, 'utf8'))"
+
+          # Bundled skills install offline from the shipped registry.
+          ag-plugin install "$id" --json > /dev/null
+          test -f ".antigravity/plugins/$id/SKILL.md"
+          test -f ".agents/skills/$id/SKILL.md"
+          ag-plugin install "$id" --global --json > /dev/null
+          test -f "$AG_PLUGIN_HOME/plugins/$id/SKILL.md"
+          test -f "$AG_PLUGIN_SKILLS_DIR/$id/SKILL.md"
+          ag-plugin list --installed --json | node -e "JSON.parse(require('fs').readFileSync(0, 'utf8'))"
+
+          # Without a scope flag, uninstall removes the skill from every scope.
+          ag-plugin uninstall "$id" --json > /dev/null
+          test ! -e ".antigravity/plugins/$id"
+          test ! -e ".agents/skills/$id"
+          test ! -e "$AG_PLUGIN_HOME/plugins/$id"
+          test ! -e "$AG_PLUGIN_SKILLS_DIR/$id"
+
+          # Unknown ids are reported as a failed operation (exit 1).
+          status=0; ag-plugin install definitely-not-a-skill --json > /dev/null 2>&1 || status=$?
+          test "$status" -eq 1

@@ -7,14 +7,19 @@
 <p align="center">
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-emerald.svg" alt="License: MIT"></a>
   <a href="https://antigravity.google"><img src="https://img.shields.io/badge/Antigravity-2.0-blueviolet" alt="Antigravity"></a>
-  <a href="https://www.npmjs.com/package/@beidawuli/antigravity-plugin-manager"><img src="https://img.shields.io/badge/npm-v3.3.1-blue.svg" alt="npm version"></a>
+  <a href="https://www.npmjs.com/package/@beidawuli/antigravity-plugin-manager"><img src="https://img.shields.io/badge/npm-v3.4.0-blue.svg" alt="npm version"></a>
+  <a href="https://github.com/AI-Safeter/antigravity-cli-plugin/actions/workflows/ci.yml"><img src="https://github.com/AI-Safeter/antigravity-cli-plugin/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
 
-`ag-plugin` is a CLI plugin manager for `antigravity-cli`. It indexes 309 agent skills across 16 categories from 13 public open-source repositories. The dashboard has four actions: browse by category, fuzzy-search by keyword, list and uninstall what you have, and add or sync upstream sources. Skill content stays at its upstream source; the manager indexes it and routes installs.
+<!-- counts: updated at release -->
+
+`ag-plugin` is a CLI plugin manager for `antigravity-cli`. It indexes 309 agent skills across 16 categories from 13 public open-source repositories. The dashboard has four actions: browse by category, fuzzy-search by keyword, list and uninstall what you have, and add or sync upstream sources. The same operations are available as plain commands (`ag-plugin install`, `ag-plugin search --json`, ...) for scripts and CI. Skill content stays at its upstream source; the manager indexes it and routes installs.
 
 ## Prerequisites
 
-[npm](https://nodejs.org/en/download/) (Node.js 18+). Network access at first run so the tool can clone the upstream skill repositories into a local cache.
+- [Node.js](https://nodejs.org/en/download/) 20.19+ or 22.12+ (npm is included).
+- [git](https://git-scm.com/downloads), to clone upstream skill repositories. Bundled skills install without it.
+- Network access the first time you install a skill from an upstream source or run a sync. Browsing, searching and installing bundled skills work offline.
 
 ## Quick Start
 
@@ -27,7 +32,7 @@ npm install -g @beidawuli/antigravity-plugin-manager
 ag-plugin
 ```
 
-On first run, the tool clones each enabled source repo into `~/.antigravity/cache/sources/` and writes a unified registry to `~/.antigravity/registry.json`.
+The first run reads the registry that ships with the package, so the catalog is available immediately. Upstream repositories are shallow-cloned into `~/.antigravity/cache/sources/` when you install a skill from them or run a sync; a sync also writes a refreshed registry to `~/.antigravity/registry.json`.
 
 ## Interface
 
@@ -39,7 +44,7 @@ The dashboard is the entry point. The footer line shows the current catalog size
 
 ![Browse by Category](images/browse_categories.png)
 
-**Search** runs a fuzzy match across name, description, and skill ID as you type. Results are ranked, with the description preview shown inline.
+**Search** ranks matches as you type, weighting the skill name highest, then the skill ID, description, and category. The preview shows the full SKILL.md, for upstream skills as well as bundled ones. Non-ASCII queries (for example Korean) work, and wide CJK characters are laid out correctly. Use PageUp/PageDown and Home/End to move through long result lists and Ctrl+U to clear the query; the list resizes to fit the terminal.
 
 ![Search Plugins](images/search_plugins.png)
 
@@ -51,7 +56,93 @@ The dashboard is the entry point. The footer line shows the current catalog size
 
 ![Manage Sources](images/manage_sources.png)
 
+## Command-line usage
+
+Run `ag-plugin` with no arguments for the dashboard. Pass a command to run one operation without prompts:
+
+```text
+ag-plugin                                   interactive dashboard
+ag-plugin list [--installed] [--category <id>] [--source <id>] [--json]
+ag-plugin search <query...> [--limit <n>] [--json]
+ag-plugin info <id> [--json]
+ag-plugin install <id...> [-g|--global] [-p|--project] [--json]
+ag-plugin uninstall <id...> [-g|--global] [-p|--project] [--json]
+ag-plugin update [--sync] [--json]
+ag-plugin sync [--concurrency <n>] [--json]
+ag-plugin categories [--json]
+ag-plugin sources [--json]
+ag-plugin help [command]                    also: -h, --help, <command> --help
+ag-plugin --version                         also: -v
+```
+
+| Command | What it does |
+|---|---|
+| `list` | List registry entries. `--installed` shows only installed plugins; `--category` and `--source` filter by the IDs that `categories` and `sources` print. |
+| `search` | Ranked fuzzy search over name, ID, description, and category. `--limit` caps the number of results. |
+| `info` | Metadata, install state, and SKILL.md of one plugin. |
+| `install` | Install one or more plugins. Project scope by default; `-g`/`--global` installs to user scope. |
+| `uninstall` | Remove plugins. Without `-g` or `-p` it removes them from every scope where they are installed. |
+| `update` | Reinstall installed plugins from the latest local cache. `--sync` pulls the sources first. |
+| `sync` | Clone or pull every enabled source in parallel (4 at a time by default) and rebuild the registry. |
+| `categories`, `sources` | List categories with counts, and configured sources with their state. |
+
+Options go after the command name (`ag-plugin install -g <id>`, not `ag-plugin -g install <id>`).
+
+**Output and exit codes.** With `--json`, a command prints exactly one JSON document to stdout and nothing else, so the output can be piped straight into `jq`. Without it, results go to stdout and progress or warnings go to stderr. Colors are turned off when output is not a terminal or when `NO_COLOR` is set. Exit codes are `0` for success, `1` when the operation failed (for example an unknown plugin ID or a failed clone), and `2` for a usage error. Running `ag-plugin` with no arguments outside a terminal prints the help and exits `2` instead of waiting for input.
+
+### Examples
+
+Install two skills for every project (user scope):
+
+```bash
+ag-plugin install -g systematic-debugging claude-skills-official--skills--pdf
+```
+
+Search and post-process the results with `jq`:
+
+```bash
+ag-plugin search react hooks --limit 5 --json | jq -r '.results[] | "\(.id)\t\(.name)"'
+```
+
+Pull the latest upstream content and refresh everything you have installed:
+
+```bash
+ag-plugin update --sync
+```
+
+Provision skills in CI or a dev container, keeping the manager's state out of the real home directory and failing the job if anything goes wrong:
+
+```bash
+export AG_PLUGIN_HOME="$RUNNER_TEMP/ag-plugin"   # any writable directory
+npx --yes @beidawuli/antigravity-plugin-manager@3.4.0 install react-best-practices systematic-debugging --json
+```
+
+The skills land in `./.agents/skills/` of the working directory, where antigravity-cli picks them up for that project.
+
+## Install locations
+
+| Scope | Flag | Install record | Runtime copy (read by antigravity-cli) |
+|---|---|---|---|
+| Project (default) | `-p`, `--project` | `./.antigravity/plugins/<id>` | `./.agents/skills/<id>` |
+| User (global) | `-g`, `--global` | `~/.antigravity/plugins/<id>` | `~/.gemini/antigravity-cli/skills/<id>` |
+
+Project-scope paths are relative to the directory you run `ag-plugin` in. Install writes both copies and uninstall removes both; the `plugins/` directory is what `ag-plugin` treats as "installed".
+
+The manager's own state lives under `~/.antigravity/`: `registry.json` (the catalog), `sources.json` (your source list), and `cache/sources/<source-id>/` (shallow clones of upstream repositories).
+
+## Environment variables
+
+| Variable | Default | Effect |
+|---|---|---|
+| `AG_PLUGIN_HOME` | `~/.antigravity` | Replaces the manager's home: registry, sources, source cache, and user-scope `plugins/`. |
+| `AG_PLUGIN_SKILLS_DIR` | `~/.gemini/antigravity-cli/skills` | Replaces the user-scope runtime skills directory. |
+| `NO_COLOR` | unset | Any non-empty value disables colored output. |
+
+Relative paths are resolved against the current directory. Setting both `AG_PLUGIN_HOME` and `AG_PLUGIN_SKILLS_DIR` to temporary directories gives you a sandbox that never touches your real installation, which is how the test suite and CI run.
+
 ## What's inside
+
+<!-- counts: updated at release -->
 
 | Category | Count | | Category | Count |
 |---|---:|---|---|---:|
@@ -70,6 +161,8 @@ The dashboard is the entry point. The footer line shows the current catalog size
 
 Each skill comes from one of these public repositories. The manager doesn't modify upstream content; it copies the original SKILL.md (or, for awesome-cursorrules, the original `.mdc` file plus a generated wrapper) into your plugins directory at install time. Each upstream repo retains its own license.
 
+<!-- counts: updated at release -->
+
 | Source | Skills | URL |
 |---|---:|---|
 | PatrickJS / awesome-cursorrules | 46 | https://github.com/PatrickJS/awesome-cursorrules |
@@ -86,16 +179,32 @@ Each skill comes from one of these public repositories. The manager doesn't modi
 | anthropics / claude-plugins-official | 4 | https://github.com/anthropics/claude-plugins-official |
 | alirezarezvani / claude-skills | 1 | https://github.com/alirezarezvani/claude-skills |
 
+One more builtin source, [sickn33 / antigravity-awesome-skills](https://github.com/sickn33/antigravity-awesome-skills), is listed but disabled by default: none of its skills are assigned a category yet, so enabling it adds a clone without adding catalog entries. You can turn it on from **Manage Skill Sources**.
+
 ## Managing sources
 
-The **Manage Skill Sources** menu lets you enable or disable a source, add a custom Git repository, or sync (pull latest and rebuild the registry). Custom sources you add are stored in `~/.antigravity/sources.json` and persist across upgrades.
+The **Manage Skill Sources** menu lets you enable or disable a source, add a custom Git repository, or sync (pull latest and rebuild the registry). From the command line, `ag-plugin sources` shows the current list and `ag-plugin sync` performs the sync. Custom sources you add are stored in `~/.antigravity/sources.json` and persist across upgrades; builtin sources added in a new release are merged into your list automatically.
 
 ## How it works
 
 1. `sources.json` lists upstream repos and their format (SKILL.md folders or `.mdc` single-files).
-2. The registry generator clones each enabled source into `~/.antigravity/cache/sources/`, recursively finds skills, and writes `registry.json` with metadata only.
+2. Sync clones or pulls each enabled source into `~/.antigravity/cache/sources/`, several in parallel. Each clone is made in a temporary directory and renamed into place, so an interrupted sync never leaves a half-cloned source. The registry generator then recursively finds skills and writes `registry.json` (metadata only, in a stable order).
 3. `categories.json` decides which skills ship and where they live in the UI. A skill not listed in `categories.json` is filtered out at registry-build time.
-4. Install copies the upstream skill folder (or single `.mdc` file) into your user-global or project-local `plugins/` directory.
+4. Install copies the upstream skill folder into your user-global or project-local `plugins/` directory and the matching runtime skills directory. A single `.mdc` file is installed together with a generated `SKILL.md` that has valid YAML frontmatter.
+
+## Troubleshooting
+
+**`git` is not installed.** Syncing and installing skills from upstream sources run `git clone`/`git pull`, so `git` must be on your `PATH`. Bundled skills (source `local`) install without it. Install git, then run `ag-plugin sync`.
+
+**A source fails with an authentication or "repository not found" error.** Git runs with `GIT_TERMINAL_PROMPT=0`, so a private, renamed, or deleted repository fails immediately instead of waiting for a password. For a custom source, use a URL that works non-interactively (`git ls-remote <url>` should succeed without prompting, for example through a credential helper or an SSH key), or disable the source in **Manage Skill Sources**.
+
+**Offline, or the first sync has not run.** The registry shipped with the package is used until a sync writes `~/.antigravity/registry.json`, so `list`, `search`, `info`, and bundled-skill installs work without network. Installing an upstream skill needs network once to clone its source; after that it is served from the cache. An interrupted sync never leaves a half-cloned source behind, so you can simply run `ag-plugin sync` again once you are back online.
+
+**`ERR_REQUIRE_ESM` on startup.** Your Node.js is too old to load the CLI's dependencies. Upgrade to 20.19+ or 22.12+ (`node --version` shows what you have).
+
+**`ag-plugin` prints help and exits with code 2 in a script.** Without arguments it only starts the dashboard in an interactive terminal. Pass a command, for example `ag-plugin list --json`.
+
+**Installed skills don't show up in antigravity-cli.** Project-scope installs go to `./.agents/skills/` of the directory you ran the command in. Check `ag-plugin list --installed`, or reinstall with `-g` to make a skill available everywhere.
 
 ## Contributing
 
@@ -105,7 +214,7 @@ You can contribute in three ways:
 2. Add a category assignment in `categories.json` to surface skills already in cached upstream repos.
 3. Author a local skill following the SKILL.md format described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-Run `npm run validate` before opening a PR to verify any changes pass the static checks.
+Run `npm test` and `npm run validate` (or `npm run ci` for both) before opening a PR. Release notes are in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
