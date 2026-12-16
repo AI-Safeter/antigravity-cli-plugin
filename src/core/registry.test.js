@@ -206,8 +206,21 @@ describe('getRegistry: user registry written by another release', () => {
     expect(fs.statSync(paths.USER_REGISTRY_PATH).ino).toBe(before);
   });
 
+  const MY_SRC = { id: 'my-src', name: 'Mine', url: 'https://example.com/mine.git', enabled: true };
+
+  it('drops entries of custom sources that were removed or disabled', async () => {
+    const GONE = { id: 'gone-src--skills--x', name: 'X', source: 'gone-src', relativeSkillDir: 'skills/x', category: 'custom' };
+    const OFF = { id: 'off-src--skills--y', name: 'Y', source: 'off-src', relativeSkillDir: 'skills/y', category: 'custom' };
+    writeUserRegistry({ schemaVersion: SCHEMA, plugins: [...CUSTOM, GONE, OFF] });
+    writeUserSources([MY_SRC, { id: 'off-src', name: 'Off', url: 'https://example.com/off.git', enabled: false }]);
+    const plugins = await getRegistry({ log: null, deps: fakeUpdateRegistry() });
+    expect(plugins.slice(-2)).toEqual(CUSTOM);
+    expect(plugins.some(p => p.source === 'gone-src' || p.source === 'off-src')).toBe(false);
+  });
+
   it('also merges a registry stamped with another version', async () => {
     writeUserRegistry({ schemaVersion: SCHEMA, packageVersion: '3.3.1', plugins: CUSTOM });
+    writeUserSources([MY_SRC]);
     const plugins = await getRegistry({ log: null, deps: fakeUpdateRegistry() });
     const enabled = new Set(SHIPPED_SOURCES.filter(s => s.enabled).map(s => s.id));
     expect(plugins).toEqual([...SHIPPED.filter(p => enabled.has(p.source)), ...CUSTOM]);
@@ -219,7 +232,9 @@ describe('getRegistry: user registry written by another release', () => {
     const spies = ['log', 'warn', 'error', 'info'].map(m => vi.spyOn(console, m).mockImplementation(() => {}));
     try {
       const plugins = await getRegistry({ log: null, deps: fakeUpdateRegistry() });
-      expect(plugins.length).toBe(SHIPPED.length + CUSTOM.length);
+      // No user sources.json: the shipped sources, so no custom entries.
+      const enabled = new Set(SHIPPED_SOURCES.filter(s => s.enabled).map(s => s.id));
+      expect(plugins).toEqual(SHIPPED.filter(p => enabled.has(p.source)));
       for (const spy of spies) expect(spy).not.toHaveBeenCalled();
     } finally {
       spies.forEach(spy => spy.mockRestore());
@@ -231,6 +246,7 @@ describe('getRegistry: user registry written by another release', () => {
 
   it('returns the merged list even when the user registry cannot be written', async () => {
     writeUserRegistry({ schemaVersion: SCHEMA, plugins: CUSTOM });
+    writeUserSources([MY_SRC]);
     vi.spyOn(sourcesModule, 'writeJsonAtomic').mockRejectedValue(Object.assign(new Error('EROFS'), { code: 'EROFS' }));
     try {
       const plugins = await getRegistry({ log: null, deps: fakeUpdateRegistry() });

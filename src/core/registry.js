@@ -56,8 +56,8 @@ function sourceIdOf(plugin) {
 // that release's catalog: skills re-pointed or added since would be
 // "Unknown plugin id" until the user syncs. Rebuild it offline from this
 // release's shipped catalog (entries of sources enabled in the user's
-// sources.json) plus the old registry's entries of custom sources, which
-// only a sync could index. Written back stamped with this version, so this
+// sources.json) plus the old registry's entries of custom sources that are
+// still enabled, which only a sync could index. Written back stamped with this version, so this
 // runs once per upgrade. Resolves the merged plugin list.
 async function upgradeUserRegistry(userPlugins, { schemaVersion, packageVersion }) {
   const sourcesStore = require('./sources');
@@ -83,7 +83,9 @@ async function upgradeUserRegistry(userPlugins, { schemaVersion, packageVersion 
     merged.push(plugin);
   };
   shipped.filter(p => enabled.has(sourceIdOf(p))).forEach(add);
-  userPlugins.filter(p => !builtin.has(sourceIdOf(p))).forEach(add);
+  // Custom-source entries only while that source is still configured and
+  // enabled (a sync would drop the others too).
+  userPlugins.filter(p => !builtin.has(sourceIdOf(p)) && enabled.has(sourceIdOf(p))).forEach(add);
 
   const data = { schemaVersion };
   if (packageVersion) data.packageVersion = packageVersion;
