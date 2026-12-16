@@ -22,6 +22,14 @@ const LABELS = new Map([
   ['testing', 'Testing & Quality']
 ]);
 
+const KOREAN = [
+  { id: 'ko--data-analysis', name: '데이터 분석 도우미', description: '판다스로 데이터를 분석하고 시각화합니다.', category: 'data' },
+  { id: 'ko--git', name: '깃 커밋 메시지', description: '커밋 메시지를 한국어로 작성합니다.', category: 'workflow' },
+  { id: 'ko--test', name: '테스트 자동화', description: '단위 테스트와 통합 테스트를 작성합니다.', category: 'testing' },
+  { id: 'en--pandas', name: 'pandas', description: 'Data analysis with pandas', category: 'data' },
+  { id: 'ja--data', name: 'データ分析', description: 'パンダスでデータ分析', category: 'data' }
+];
+
 const FIXTURE = [
   { id: 'alpha', name: 'alpha', description: 'Schema migrations for relational databases', category: 'databases' },
   { id: 'beta', name: 'beta', description: '한국어 설명이 있는 프론트엔드 스킬', category: 'frontend' },
@@ -54,6 +62,83 @@ describe('createSearcher on the bundled registry', () => {
 
   it.each(TOP)('%s ranks the expected plugins first', (query, expected) => {
     expect(ids(query, expected.length)).toEqual(expected);
+  });
+
+  // [query, id, n]: the plugin a person typing the query is after, in the top n.
+  it.each([
+    ['terminal', 'bash-linux', 3],
+    ['claude', 'mattpocock-skills--skills--misc--git-guardrails-claude-code', 3],
+    ['claude', 'claude-skills-official--skills--claude-api', 3],
+    ['react hooks', 'react-best-practices', 1],
+    ['go testing', 'terminalskills-skills--skills--golang', 1],
+    ['go', 'go-concurrency-patterns', 1],
+    ['go', 'terminalskills-skills--skills--golang', 2],
+    ['ts', 'terminalskills-skills--skills--typescript', 3],
+    ['docker', 'awesome-cursorrules--docker', 1],
+    ['dokcer', 'terminalskills-skills--skills--docker-helper', 2],
+    ['python', 'python-pro', 1],
+    ['pyhton', 'python-pro', 1],
+    ['react', 'react-best-practices', 1],
+    ['test', 'superpowers--skills--test-driven-development', 2],
+    ['rust', 'rust-pro', 2],
+    ['kubernetes', 'terminalskills-skills--skills--kubernetes-helm', 2],
+    ['pdf', 'claude-skills-official--skills--pdf', 1],
+    ['sql', 'postgresql', 3]
+  ])('%s ranks %s in the top %i', (query, id, n) => {
+    expect(ids(query, n)).toContain(id);
+  });
+
+  // [query, part of an id, n]: plugins that only match by accident stay out
+  // of the top n (Infinity: out of the results).
+  it.each([
+    ['terminal', 'terminalskills-skills--', 1], // only the id's source part matches
+    ['claude', 'claude-scientific-skills--', 3],
+    ['react hooks', '--resend', 5], // "hooks" inside "webhooks"
+    ['react hooks', '--clerk-auth', 5],
+    ['go testing', 'django', 5], // "go" inside "Django"
+    ['go', 'django', Infinity],
+    ['go', 'mongodb', Infinity],
+    ['go', 'algorithmic-art', Infinity],
+    ['ts', 'statsmodels', Infinity], // "ts" inside "statsmodels"
+    ['ts', 'secrets-management', Infinity],
+    ['rust', 'trust', Infinity]
+  ])('%s keeps %s out of the top %s', (query, part, n) => {
+    for (const id of ids(query, n === Infinity ? undefined : n)) expect(id).not.toContain(part);
+  });
+
+  // Text of the plugin a person reads: name, id leaf, description, category.
+  const readable = (p) => `${p.name} ${p.id.split('--').pop()} ${p.description || ''} ${REAL_LABELS.get(p.category) || ''}`.toLowerCase();
+  const startsWord = (word) => new RegExp(`(^|[^\\p{L}\\p{N}])${word}`, 'u');
+
+  it.each(['terminal', 'claude', 'awesome', 'te', 'ter', 'cla', 'aw', 'super'])(
+    '%s ranks plugins that mention it above plugins matching only by their id source', (query) => {
+      const results = real.search(query);
+      expect(results.length).toBeGreaterThan(0);
+      const mentions = results.map((p) => startsWord(query).test(readable(p)));
+      const lastMention = mentions.lastIndexOf(true);
+      const firstOther = mentions.indexOf(false);
+      expect(lastMention, query).toBeLessThan(firstOther === -1 ? Infinity : firstOther);
+      for (const p of results) expect(text(p), p.id).toContain(query);
+    }
+  );
+
+  it.each(['go', 'ts', 'js', 'ai', 'te', 'c'])('one- and two-letter query %s matches at word starts only', (query) => {
+    const results = real.search(query);
+    expect(results.length).toBeGreaterThan(0);
+    for (const p of results) expect(text(p), p.id).toMatch(startsWord(query));
+  });
+
+  it('keeps two-letter queries focused', () => {
+    expect(real.search('ts').length).toBeLessThan(10);
+    expect(real.search('go').length).toBeLessThan(15);
+    // A name starting with the letters only beats whole-word names when the
+    // letters are its whole first word.
+    expect(ids('ai', 4)).not.toContain('terminalskills-skills--skills--airflow');
+  });
+
+  it('caps fallback matches: "terminal" is not flooded by its source namesake', () => {
+    expect(real.search('terminal').length).toBeLessThanOrEqual(20);
+    expect(real.search('awesome').length).toBeGreaterThan(20); // a whole source word still lists it
   });
 
   it.each([
@@ -98,7 +183,8 @@ describe('createSearcher on the bundled registry', () => {
 
   it('keeps per-keystroke cost low', () => {
     const fresh = createSearcher(REAL, { categoryLabels: loadCategoryLabels() });
-    const queries = ['kubernetes', 'dokcer', 'react hooks', 'pyhton testng', 'typescript react nextjs',
+    const queries = ['kubernetes', 'dokcer', 'react hooks', 'pyhton testng', 'typescript react nextjs', 'terminal',
+      'go testing', '데이터분석', '커밋 메세지',
       'Use when implementing any feature or bugfix, before writing implementation code'];
     let keystrokes = 0;
     let worst = 0;
@@ -112,7 +198,7 @@ describe('createSearcher on the bundled registry', () => {
       }
     }
     const average = Number(process.hrtime.bigint() - started) / 1e6 / keystrokes;
-    expect(average).toBeLessThan(15);
+    expect(average).toBeLessThan(5);
     expect(worst).toBeLessThan(100); // generous: shared CI machines stall
   });
 });
@@ -153,6 +239,61 @@ describe('createSearcher on fixtures', () => {
     expect(fixture.search('프론트').map((p) => p.id)).toEqual(['beta']);
     expect(fixture.search('데이터')[0].id).toBe('delta');
     expect(fixture.search('데이터 도우미')[0].id).toBe('delta');
+  });
+
+  it('matches Korean written without spaces, inside compounds and with typos', () => {
+    const korean = createSearcher(KOREAN, { categoryLabels: new Map([['data', '데이터']]) });
+    const top = (query) => korean.search(query).map((p) => p.id);
+    expect(top('데이터분석')[0]).toBe('ko--data-analysis'); // "데이터 분석 도우미"
+    expect(top('데이터 분석')[0]).toBe('ko--data-analysis');
+    expect(top('분석도우미')).toEqual(['ko--data-analysis']);
+    expect(top('커밋 메시지')[0]).toBe('ko--git');
+    expect(top('커밋 메세지')[0]).toBe('ko--git'); // common misspelling of 메시지
+    expect(top('메세지')).toEqual(['ko--git']);
+    // A two-syllable word is enough for a partial match.
+    expect(top('커밋 zzzzzz')).toEqual(['ko--git']);
+    expect(top('자동화 qqqqqq')).toEqual(['ko--test']);
+    // CJK compounds: any position starts a word.
+    expect(top('分析')).toEqual(['ja--data']);
+    expect(top('자동')).toEqual(['ko--test']);
+  });
+
+  it('counts a match inside a word only for one-word queries in names', () => {
+    const registry = [
+      { id: 'webhooks', name: 'webhooks', description: 'Receive webhooks from services' },
+      { id: 'react-ui', name: 'react-ui', description: 'React components' },
+      { id: 'mysql', name: 'mysql', description: 'Relational database' },
+      { id: 'reports', name: 'reports', description: 'Runs SQL reports you can trust' }
+    ];
+    const s = createSearcher(registry, { categoryLabels: LABELS });
+    expect(s.search('react hooks').map((p) => p.id)).toEqual(['react-ui']);
+    expect(s.search('hooks').map((p) => p.id)).toEqual(['webhooks']);
+    expect(s.search('sql').map((p) => p.id)).toEqual(['mysql', 'reports']);
+    expect(s.search('rust')).toEqual([]); // inside "trust" in a description
+  });
+
+  it('matches one- and two-letter words at word starts, whole words first', () => {
+    const registry = [
+      { id: 'django', name: 'django', description: 'Web framework' },
+      { id: 'google', name: 'google-apis', description: 'Google services' },
+      { id: 'services', name: 'services', description: 'Small services in Go' },
+      { id: 'golang', name: 'golang', description: 'Tooling for the language' }
+    ];
+    const s = createSearcher(registry, { categoryLabels: LABELS });
+    expect(s.search('go').map((p) => p.id)).toEqual(['services', 'golang', 'google']);
+    expect(s.search('ng')).toEqual([]);
+  });
+
+  it('ranks the id source below real matches and extends ids only past it', () => {
+    const registry = [
+      { id: 'terminalskills--nx', name: 'nx', description: 'Monorepo builds' },
+      { id: 'terminalskills--zod', name: 'zod', description: 'Schemas' },
+      { id: 'bash', name: 'bash', description: 'Terminal patterns' }
+    ];
+    const s = createSearcher(registry, { categoryLabels: LABELS });
+    expect(s.search('terminal').map((p) => p.id)).toEqual(['bash', 'terminalskills--nx', 'terminalskills--zod']);
+    expect(s.search('terminalskills--n').map((p) => p.id)).toEqual(['terminalskills--nx']);
+    expect(s.search('terminalskills--zod').map((p) => p.id)).toEqual(['terminalskills--zod']);
   });
 
   it('matches the category label as a weak signal', () => {

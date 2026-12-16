@@ -6,7 +6,10 @@ const {
   interactiveSearchCheckbox,
   computeWindow,
   computeLayout,
+  detailLayout,
   detailBodyLines,
+  detailActions,
+  pickerRows,
   loadCategoryLabels,
   getCategoryLabel,
   renderMarkdownLines,
@@ -105,9 +108,16 @@ function harness(registry = REGISTRY, installed = [], opts = {}) {
     backspace: () => press('\u007F', { name: 'backspace' })
   };
   const type = async (text) => { for (const ch of text) await press(ch, readlineKey(ch)); };
+  // Raw bytes from one read() of the terminal, decoded by readline itself
+  // (the prompt calls readline.emitKeypressEvents on its input).
+  const read = async (bytes) => {
+    input.emit('data', Buffer.from(bytes, 'utf8'));
+    await tick();
+  };
   const frames = () => output.writes.filter((w) => w.includes('⌕'));
   const lastFrame = () => stripAnsi((frames().pop() || '').split('\u001B[0J').pop());
-  return { input, output, promise, press, burst, paste, keys, type, frames, lastFrame };
+  const query = () => ((lastFrame().match(/⌕ (.*?)(?: {2,}| *│|$)/m) || [])[1] || '').trim();
+  return { input, output, promise, press, burst, paste, keys, type, read, frames, lastFrame, query };
 }
 
 describe('search integration', () => {
@@ -280,11 +290,60 @@ describe('buildDetailLines', () => {
       expect(lines[1]).toMatch(/Name:\s+gamma/);
       expect(lines.join('\n')).toMatch(/… \d+ more lines · full text: \/x\/SKILL\.md/);
     }
-    // Tall terminals still stop at 60 body lines; tiny ones still show 7.
+    // Tall terminals still stop at 60 body lines; 80x24 shows 7; shorter
+    // ones shrink the body (and the header) instead of scrolling.
     expect(detailBodyLines(500, 7)).toBe(60);
     expect(detailBodyLines(24, 7)).toBe(7);
-    expect(detailBodyLines(10, 7)).toBe(7);
+    expect(detailBodyLines(15, 7)).toBe(2);
+    expect(detailBodyLines(10, 7)).toBe(0);
     expect(detailBodyLines(undefined)).toBe(60);
+  });
+
+  it('shrinks header and body on short terminals instead of scrolling the header away', () => {
+    expect(detailLayout(24, 7)).toMatchObject({ kind: 'full', bodyLines: 7 });
+    expect(detailLayout(23, 7)).toMatchObject({ kind: 'compact', bodyLines: 10 });
+    expect(detailLayout(15, 7)).toMatchObject({ kind: 'compact', bodyLines: 2 });
+    expect(detailLayout(13, 7)).toMatchObject({ kind: 'minimal', bodyLines: 2 });
+    expect(detailLayout(11, 7)).toMatchObject({ kind: 'minimal', bodyLines: 0 });
+    expect(detailLayout(9, 7)).toMatchObject({ kind: 'minimal', bodyLines: 0, maxRows: 2 });
+    expect(detailLayout(5, 7)).toMatchObject({ kind: 'minimal', maxRows: 0 });
+
+    const body = Array.from({ length: 200 }, (_, i) => `line ${i}`).join('\n');
+    const at15 = buildDetailLines(remote, { termWidth: 80, rows: 15, reservedRows: 7, body, skillPath: '/x/SKILL.md' }).map(stripAnsi);
+    expect(at15).toHaveLength(8);
+    expect(at15[1]).toMatch(/Name:\s+gamma/);
+    expect(at15[2]).toMatch(/ID:\s+gamma/);
+    expect(at15[3]).toMatch(/Status:\s+Not selected/);
+    expect(at15[at15.length - 1]).toMatch(/… 198 more lines · full text: \/x\/SKILL\.md/);
+
+    const at11 = buildDetailLines(remote, { termWidth: 80, rows: 11, reservedRows: 7, body, skillPath: '/x/SKILL.md' }).map(stripAnsi);
+    expect(at11).toHaveLength(4);
+    expect(at11[0]).toMatch(/Name:\s+gamma/);
+    expect(at11[2]).toMatch(/Status:/);
+    expect(at11[3]).toMatch(/… 200 more lines/);
+  });
+
+  it('keeps every detail line within narrow terminals, Status included', () => {
+    const p = { ...remote, id: 'some-source--a-rather-long-plugin-identifier', name: 'a rather long plugin name' };
+    for (let termWidth = 8; termWidth <= 40; termWidth++) {
+      for (const opts of [{ isSelected: true }, { isInstalled: true }, { body: '# T\n\n' + 'word '.repeat(80) }]) {
+        const lines = buildDetailLines(p, { termWidth, rows: 30, reservedRows: 7, categoryLabel: 'Testing & Quality', ...opts });
+        for (const l of lines) expect(stringWidth(l), `${termWidth}: ${stripAnsi(l)}`).toBeLessThan(termWidth);
+      }
+    }
+    const narrow = buildDetailLines(p, { termWidth: 24, rows: 30, isSelected: true }).map(stripAnsi);
+    expect(narrow.find((l) => l.includes('Status:'))).toMatch(/^ Status: Selected f…$/);
+  });
+
+  it('sizes the action picker, wrapped lines included', () => {
+    const choices = detailActions({ isInstalled: false, isSelected: false, selectedCount: 2, termWidth: 80 });
+    expect(choices.map((c) => c.value)).toEqual(['toggle', 'install_single', 'install_selected', 'back']);
+    expect(pickerRows(choices, 80)).toBe(7);
+    // Narrow terminals get short labels; what still wraps is counted.
+    const short = detailActions({ isInstalled: false, isSelected: true, selectedCount: 12, termWidth: 30 });
+    expect(short.map((c) => c.name)).toEqual(['○ Deselect', '📥 Install now', '📥 Install 12 selected', '⬅️ Back']);
+    expect(pickerRows(short, 30)).toBe(7);
+    expect(pickerRows(short, 16)).toBeGreaterThan(7);
   });
 
   it('caps a long description the same way and keeps the sync hint', () => {
@@ -591,6 +650,80 @@ describe('interactiveSearchCheckbox', () => {
     }
   });
 
+  it('fits list frames into short, narrow terminals and keeps the query visible', async () => {
+    for (const rows of [8, 12, 15, 24]) {
+      for (let columns = 16; columns <= 34; columns++) {
+        const h = harness(manyItems(30), [], { rows, columns });
+        const check = (label) => {
+          const lines = h.lastFrame().split('\n');
+          expect(lines.length, `${rows}x${columns} ${label}`).toBeLessThanOrEqual(rows);
+          for (const l of lines) expect(stringWidth(l), `${rows}x${columns} ${label}: ${l}`).toBeLessThanOrEqual(columns);
+        };
+        check('initial');
+        await h.type('item-1');
+        check('typed');
+        // The whole query stays visible; the status gives way first.
+        expect(h.lastFrame(), `${rows}x${columns}`).toMatch(/⌕ item-1( |$)/m);
+        await h.type('zz');
+        check('no results');
+        expect(h.lastFrame(), `${rows}x${columns}`).toMatch(/⌕ item-1zz( |$)/m);
+        expect(h.lastFrame()).toMatch(/No match/);
+        await h.keys.esc();
+        await h.promise;
+      }
+    }
+  });
+
+  it('shows the selection status in the one-line layout when there is room', async () => {
+    const wide = harness(manyItems(30), [], { rows: 8, columns: 27 });
+    await wide.type('item');
+    expect(wide.lastFrame().split('\n')[0]).toMatch(/⌕ item\s+0 sel · 1\/30$/);
+    await wide.keys.esc();
+    await wide.promise;
+    const narrow = harness(manyItems(30), [], { rows: 8, columns: 20 });
+    await narrow.type('item');
+    expect(narrow.lastFrame().split('\n')[0]).toMatch(/⌕ item\s+1\/30$/);
+    await narrow.type('-1');
+    expect(narrow.lastFrame().split('\n')[0]).toMatch(/⌕ item-1\s+1\/10$/);
+    await narrow.keys.esc();
+    await narrow.promise;
+  });
+
+  it('fits the detail screen and the action picker into short, narrow terminals', async () => {
+    const body = Array.from({ length: 300 }, (_, i) => `body line ${i}`).join('\n');
+    for (const rows of [8, 12, 15, 24]) {
+      for (const columns of [16, 20, 24, 27, 30, 34, 80]) {
+        let detail = null;
+        let reserved = 0;
+        const h = harness(REGISTRY, [], {
+          rows,
+          columns,
+          readBody: () => body,
+          promptAction: async (config) => {
+            const written = stripAnsi(h.output.writes.join('').split('\u001B[0J').pop());
+            detail = written === '' ? [] : written.replace(/\n$/, '').split('\n');
+            reserved = pickerRows(config.choices, columns);
+            return 'back';
+          }
+        });
+        await h.keys.space();
+        await h.keys.down();
+        await h.keys.enter();
+        await flush();
+        const label = `${rows}x${columns}`;
+        expect(detail, label).not.toBeNull();
+        if (reserved < rows) expect(detail.length + reserved, label).toBeLessThanOrEqual(rows);
+        for (const l of detail) expect(stringWidth(l), `${label}: ${l}`).toBeLessThan(columns);
+        if (rows - reserved >= 3) {
+          expect(detail.join('\n'), label).toMatch(/Name:/);
+          expect(detail.join('\n'), label).toMatch(/Status:/);
+        }
+        await h.keys.esc();
+        await h.promise;
+      }
+    }
+  });
+
   it('shows two-row items in the compact layout and one-row items in the minimal one', async () => {
     const compact = harness(manyItems(30), [], { rows: 15, columns: 80 });
     expect(compact.lastFrame()).toContain('Discover plugins');
@@ -666,7 +799,7 @@ describe('interactiveSearchCheckbox paste handling', () => {
     await h.burst([
       ...Array.from('  alpha\r\n\tbeta\u0007', (ch) => [ch, readlineKey(ch)]),
       colour,
-      ...Array.from('  gamma\u0015', (ch) => [ch, readlineKey(ch)])
+      ...Array.from('  gamma\u0002', (ch) => [ch, readlineKey(ch)])
     ]);
     expect(h.lastFrame()).toMatch(/⌕ alpha beta gamma +│/);
     await h.keys.esc();
@@ -682,6 +815,66 @@ describe('interactiveSearchCheckbox paste handling', () => {
     await expect(h.promise).resolves.toEqual([]);
   });
 
+  // One read() from the terminal holding several keys: type-ahead, a slow
+  // SSH or mosh link, an IME commit followed by a key.
+  it.each([
+    ['reacy⌫t', 'reacy\u007Ft', 'react'], // DEL (Backspace)
+    ['reacy^Ht', 'reacy\bt', 'react'], // BS (Ctrl+H)
+    ['abc^Uxyz', 'abc\u0015xyz', 'xyz'],
+    ['go⌫⌫rust', 'go\u007F\u007Frust', 'rust'],
+    ['데이타⌫터', '데이타\u007F터', '데이터'],
+    ['ga😀⌫', 'ga😀\u007F', 'ga'], // whole graphemes
+    ['abc^U', 'abc\u0015', ''],
+    ['⌫⌫ab', '\u007F\u007Fab', 'ab'] // extra Backspace on an empty query
+  ])('applies Backspace and Ctrl+U in order within one read: %s', async (label, bytes, expected) => {
+    const h = harness();
+    await h.read(bytes);
+    expect(h.query()).toBe(expected || 'Search…');
+    await h.keys.esc();
+    await expect(h.promise).resolves.toBeNull();
+  });
+
+  it('applies edits inside a multi-character keypress and a readline burst alike', async () => {
+    const h = harness();
+    await h.press('reacy\u007Ft hooks\u0015alp', {});
+    expect(h.query()).toBe('alp');
+    await h.burst([
+      ['x', { name: 'x' }],
+      ['\u007F', { name: 'backspace' }],
+      ['\u0015', { name: 'u', ctrl: true }],
+      ['b', { name: 'b' }],
+      ['e', { name: 'e' }]
+    ]);
+    expect(h.query()).toBe('be');
+    await h.keys.tab();
+    await expect(h.promise).resolves.toEqual([]);
+  });
+
+  it('still ignores Enter and Space toggles inside a read with text', async () => {
+    const promptAction = vi.fn(async () => 'back');
+    const h = harness(REGISTRY, [], { promptAction });
+    await h.read('alpha\r');
+    await h.read(' beta\n');
+    expect(h.query()).toBe('alpha beta');
+    expect(h.lastFrame()).toContain('0 selected');
+    expect(promptAction).not.toHaveBeenCalled();
+    // The same keys on their own still act.
+    await h.keys.ctrlU();
+    await h.read(' ');
+    expect(h.lastFrame()).toContain('1 selected');
+    await h.read('\r');
+    await flush();
+    expect(promptAction).toHaveBeenCalledTimes(1);
+    await h.keys.esc();
+    await h.promise;
+  });
+
+  it('honours Esc inside a burst', async () => {
+    const h = harness();
+    await h.burst([['a', { name: 'a' }], [undefined, { name: 'escape', meta: true }], ['b', { name: 'b' }]]);
+    await expect(h.promise).resolves.toBeNull();
+  });
+
   it('still honours Ctrl+C inside a burst', async () => {
     const h = harness();
     await h.burst([['a', { name: 'a' }], ['\u0003', { name: 'c', ctrl: true }], ['b', { name: 'b' }]]);
@@ -689,15 +882,17 @@ describe('interactiveSearchCheckbox paste handling', () => {
   });
 
   it('applies navigation keys of a burst to the updated results', async () => {
-    const h = harness(manyItems(20));
+    const items = manyItems(20);
+    const expected = createSearcher(items, { categoryLabels: LABELS }).search('1');
+    const h = harness(items);
     await h.burst([['1', { name: '1' }], [undefined, { name: 'down' }]]);
-    // "1" starts a word in item-10..19 and is inside one in item-01; Down
-    // moves from the first new result to the second.
+    // "1" is a whole word in item-01's description and starts a word in
+    // item-10..19; Down moves from the first new result to the second.
     expect(h.lastFrame()).toContain('11 results');
-    expect(h.lastFrame()).toMatch(/❯ ○ item-11/);
+    expect(h.lastFrame()).toContain(`❯ ○ ${expected[1].id}`);
     await h.keys.space();
     await h.keys.tab();
-    await expect(h.promise).resolves.toEqual(['item-11']);
+    await expect(h.promise).resolves.toEqual([expected[1].id]);
   });
 
   it('handles a long paste with one search and stays fast', async () => {

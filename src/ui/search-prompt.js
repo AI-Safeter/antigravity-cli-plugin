@@ -46,13 +46,28 @@ const FULL_CHROME_ROWS = 8; // plus the footer lines
 const COMPACT_CHROME_ROWS = 7;
 const MIN_ITEMS_PER_PAGE = 3;
 const MIN_ROWS_FOR_MINIMAL_FOOTER = 6;
+// The one-line layout keeps this much of the query (or all of a shorter one)
+// visible before it shows the selection / position status.
+const MIN_QUERY_ROOM = 12;
 const DETAIL_MAX_LINES = 60;
-// Enough to read something; also exactly what an 80x24 terminal leaves with
-// the largest action picker, so the whole detail screen fits there.
+// Detail layouts, from roomiest to tightest (see detailLayout):
+//   full     title border, 6 fields, section border, body, "more lines"
+//            hint, closing border; used while at least DETAIL_MIN_LINES of
+//            body fit (exactly what an 80x24 terminal leaves with the
+//            largest action picker)
+//   compact  title border, Name/ID/Status, section border, body (1+), hint
+//   minimal  Name/ID/Status, body (0-2), hint; on the tiniest terminals only
+//            as many of the three fields as fit
 const DETAIL_MIN_LINES = 7;
-// Rows of the detail screen besides the body: title border, 6 fields,
-// section border, "more lines" hint, closing border.
 const DETAIL_CHROME_ROWS = 10;
+const DETAIL_COMPACT_CHROME_ROWS = 6;
+const DETAIL_MINIMAL_CHROME_ROWS = 4;
+const DETAIL_LABEL_WIDTH = 12;
+// Below this box width field labels are not padded into a column.
+const MIN_BOX_WIDTH_FOR_LABEL_COLUMN = 40;
+const ACTION_MESSAGE = 'Select action:';
+// Shorter action labels below this terminal width, so the picker does not wrap.
+const MIN_WIDTH_FOR_LONG_ACTIONS = 44;
 // Untrusted SKILL.md bodies are cut before sanitizing and rendering.
 const MAX_PREVIEW_BODY = 200 * 1024;
 const MAX_PREVIEW_DESCRIPTION = 20000;
@@ -253,13 +268,61 @@ function renderMarkdownLines(body, width) {
   return out;
 }
 
+// Detail layout for a `rows`-tall terminal leaving `reservedRows` for what
+// follows (the action picker): { kind, bodyLines, maxRows }. The header and
+// body never need more than rows - reservedRows rows (unknown height: full
+// layout, DETAIL_MAX_LINES body lines); `maxRows` caps the tiniest case.
+function detailLayout(rows, reservedRows = 0) {
+  if (!Number.isFinite(rows) || rows <= 0) return { kind: 'full', bodyLines: DETAIL_MAX_LINES, maxRows: Infinity };
+  const room = Math.floor(rows) - Math.max(0, reservedRows | 0);
+  if (room >= DETAIL_CHROME_ROWS + DETAIL_MIN_LINES) {
+    return { kind: 'full', bodyLines: Math.min(DETAIL_MAX_LINES, room - DETAIL_CHROME_ROWS), maxRows: room };
+  }
+  if (room > DETAIL_COMPACT_CHROME_ROWS) {
+    return { kind: 'compact', bodyLines: room - DETAIL_COMPACT_CHROME_ROWS, maxRows: room };
+  }
+  return { kind: 'minimal', bodyLines: Math.max(0, room - DETAIL_MINIMAL_CHROME_ROWS), maxRows: Math.max(0, room) };
+}
+
 // Body lines that fit on a `rows`-tall terminal under the detail header,
-// leaving `reservedRows` for what follows (the action picker). Never fewer
-// than DETAIL_MIN_LINES, never more than DETAIL_MAX_LINES.
+// leaving `reservedRows` for the action picker (0 when only the header fits).
 function detailBodyLines(rows, reservedRows = 0) {
-  if (!Number.isFinite(rows) || rows <= 0) return DETAIL_MAX_LINES;
-  const fit = Math.floor(rows) - DETAIL_CHROME_ROWS - Math.max(0, reservedRows | 0);
-  return Math.min(DETAIL_MAX_LINES, Math.max(DETAIL_MIN_LINES, fit));
+  return detailLayout(rows, reservedRows).bodyLines;
+}
+
+// Action picker choices; short labels on narrow terminals.
+function detailActions({ isInstalled, isSelected, selectedCount, termWidth }) {
+  const long = !(termWidth > 0) || termWidth >= MIN_WIDTH_FOR_LONG_ACTIONS;
+  const choices = [];
+  if (!isInstalled) {
+    choices.push({
+      name: isSelected
+        ? (long ? '○ Deselect this plugin' : '○ Deselect')
+        : (long ? '● Select this plugin for installation' : '● Select'),
+      value: 'toggle'
+    });
+    choices.push({ name: long ? '📥 Install this plugin immediately' : '📥 Install now', value: 'install_single' });
+  }
+  if (selectedCount > 0) {
+    const plural = selectedCount === 1 ? '' : 's';
+    choices.push({
+      name: long ? `📥 Install all ${selectedCount} selected plugin${plural}` : `📥 Install ${selectedCount} selected`,
+      value: 'install_selected'
+    });
+  }
+  choices.push({ name: long ? '⬅️ Go back to search' : '⬅️ Back', value: 'back' });
+  return choices;
+}
+
+// Rows the action picker (@inquirer/select) takes on a `termWidth`-wide
+// terminal: message line, one line per choice, a blank line and the key help
+// line, each wrapped to the width.
+function pickerRows(choices, termWidth) {
+  const width = termWidth > 0 ? Math.floor(termWidth) : 80;
+  const rowsOf = (text) => Math.max(wrapText(text, width).length, Math.ceil(stringWidth(text) / width));
+  let rows = rowsOf(`◆  ${ACTION_MESSAGE}`) + 1 + rowsOf('↑↓ navigate • ⏎ select');
+  for (const c of choices) rows += rowsOf(`❯  ${c.name}`);
+  return rows;
 }
 
 // `━━ LABEL ━━━━…` border, `width` cells wide.
@@ -268,17 +331,26 @@ function labelledBorder(label, width) {
   return V2_VIOLET('━━ ') + V2_CYAN.bold(text) + V2_VIOLET(' ' + '━'.repeat(Math.max(0, width - 4 - stringWidth(text))));
 }
 
-// Full detail screen for one plugin, as lines (each fits `termWidth`).
+// Detail screen for one plugin, as lines (each narrower than `termWidth`).
 // The body is capped to opts.maxLines, else to what fits in opts.rows with
-// opts.reservedRows left free (see detailBodyLines), with a "… N more lines"
+// opts.reservedRows left free (see detailLayout), with a "… N more lines"
 // hint, so the header is still on screen when the action picker appears.
 function buildDetailLines(plugin, opts = {}) {
-  const termWidth = opts.termWidth || 80;
-  const boxWidth = Math.max(20, Math.min(80, termWidth - 4));
+  const termWidth = opts.termWidth > 0 ? Math.floor(opts.termWidth) : 80;
+  const boxWidth = Math.max(1, Math.min(20, termWidth - 1), Math.min(80, termWidth - 4));
+  const layout = opts.maxLines
+    ? { kind: 'full', bodyLines: Math.max(1, opts.maxLines), maxRows: Infinity }
+    : detailLayout(opts.rows, opts.reservedRows);
+  const labelColumn = boxWidth >= MIN_BOX_WIDTH_FOR_LABEL_COLUMN;
   const border = V2_VIOLET('━'.repeat(boxWidth));
-  const maxLines = Math.max(1, opts.maxLines || detailBodyLines(opts.rows, opts.reservedRows));
-  const valueWidth = boxWidth - 14;
-  const field = (label, value) => ` ${chalk.bold(padEnd(label + ':', 12))} ${value}`;
+  // ` Label:      value`, the value cut to what is left of the box.
+  const field = (label, value) => {
+    const text = label + ':';
+    const width = labelColumn ? Math.max(DETAIL_LABEL_WIDTH, stringWidth(text)) : stringWidth(text);
+    const room = boxWidth - 2 - width;
+    if (room < 1) return ' ' + chalk.bold(truncate(text, boxWidth - 1));
+    return ` ${chalk.bold(padEnd(text, width))} ${truncate(value, room)}`;
+  };
 
   const p = plugin || {};
   const source = toSingleLine(p.source || 'local');
@@ -287,21 +359,33 @@ function buildDetailLines(plugin, opts = {}) {
   if (opts.isInstalled) status = chalk.green('Installed');
   else if (opts.isSelected) status = V2_CYAN('Selected for install');
 
-  const lines = [
-    labelledBorder('PLUGIN DETAILED VIEW', boxWidth),
-    field('Name', truncate(toSingleLine(p.name || p.id || ''), valueWidth)),
-    field('ID', truncate(toSingleLine(p.id || ''), valueWidth)),
-    field('Category', categoryLabel ? truncate(categoryLabel, valueWidth) : chalk.gray('—')),
-    field('Source', truncate(source === 'local' ? 'local (bundled)' : source, valueWidth)),
-    field('Repository', p.repository ? truncate(toSingleLine(p.repository), valueWidth) : chalk.gray('—')),
-    field('Status', status)
-  ];
+  const name = field('Name', toSingleLine(p.name || p.id || ''));
+  const id = field('ID', toSingleLine(p.id || ''));
+  const statusLine = field('Status', status);
+  const lines = [];
+  if (layout.kind === 'full') {
+    lines.push(
+      labelledBorder('PLUGIN DETAILED VIEW', boxWidth),
+      name,
+      id,
+      field('Category', categoryLabel || chalk.gray('—')),
+      field('Source', source === 'local' ? 'local (bundled)' : source),
+      field('Repository', p.repository ? toSingleLine(p.repository) : chalk.gray('—')),
+      statusLine
+    );
+  } else if (layout.kind === 'compact') {
+    lines.push(labelledBorder('PLUGIN DETAILED VIEW', boxWidth), name, id, statusLine);
+  } else {
+    lines.push(name, id, statusLine);
+    if (layout.maxRows < DETAIL_MINIMAL_CHROME_ROWS) return lines.slice(0, layout.maxRows);
+  }
 
-  const contentWidth = boxWidth - 4;
-  // Up to `budget` lines, then one `… N more lines · <hint>` line; a path
-  // in the hint keeps its end (the file name) when it has to be shortened.
+  const contentWidth = Math.max(1, boxWidth - 4);
+  // Up to `budget` lines, then one `… N more lines · <hint>` line (or the
+  // last line itself, when that is the only one left); a path in the hint
+  // keeps its end (the file name) when it has to be shortened.
   const pushCapped = (rendered, budget, hint) => {
-    const shown = rendered.length > budget ? rendered.slice(0, Math.max(1, budget)) : rendered;
+    const shown = rendered.length > budget + 1 ? rendered.slice(0, Math.max(0, budget)) : rendered;
     for (const l of shown) lines.push(l === '' ? '' : '  ' + l);
     if (rendered.length > shown.length) {
       const more = rendered.length - shown.length;
@@ -315,31 +399,41 @@ function buildDetailLines(plugin, opts = {}) {
     }
   };
 
+  const budget = layout.bodyLines;
+  const section = (label) => {
+    if (layout.kind !== 'minimal') lines.push(labelledBorder(label, boxWidth));
+  };
   const body = typeof opts.body === 'string'
     ? sanitizeTerminalInput(clampLength(opts.body, MAX_PREVIEW_BODY)).trim()
     : '';
   if (body) {
-    lines.push(labelledBorder('SKILL.md', boxWidth));
+    section('SKILL.md');
     const hint = opts.skillPath
       ? { label: 'full text: ', path: toSingleLine(opts.skillPath) }
       : { label: 'full SKILL.md after install' };
-    pushCapped(renderMarkdownLines(body, contentWidth), maxLines, hint);
+    pushCapped(renderMarkdownLines(body, contentWidth), budget, hint);
   } else {
-    lines.push(labelledBorder('DESCRIPTION', boxWidth));
+    section('DESCRIPTION');
     const desc = sanitizeTerminalInput(clampLength(p.description || '', MAX_PREVIEW_DESCRIPTION)).trim() ||
       'No description provided.';
-    const syncHint = source !== 'local'
+    const descLines = wrapText(desc, contentWidth).map((l) => (l === '' ? '' : chalk.gray(l)));
+    let syncHint = source !== 'local'
       ? wrapText('Full SKILL.md preview appears once this source is synced (Manage Skill Sources → Sync).', contentWidth)
       : [];
-    const descBudget = Math.max(1, maxLines - (syncHint.length ? syncHint.length + 1 : 0));
-    pushCapped(wrapText(desc, contentWidth).map((l) => (l === '' ? '' : chalk.gray(l))), descBudget, null);
+    // The full layout keeps the hint below at least one description line,
+    // shorter ones only when the whole description fits too.
+    const descRows = layout.kind === 'full' ? 1 : descLines.length;
+    if (descRows + 1 + syncHint.length > budget) syncHint = [];
+    const descBudget = budget - (syncHint.length ? syncHint.length + 1 : 0);
+    pushCapped(descLines, descBudget, null);
     if (syncHint.length) {
       lines.push('');
       for (const l of syncHint) lines.push('  ' + chalk.dim(l));
     }
   }
-  lines.push(border);
-  return lines;
+  if (layout.kind === 'full') lines.push(border);
+  // Markdown keeps a minimum width; nothing may wrap on a narrow terminal.
+  return lines.map((l) => (stringWidth(l) > boxWidth ? truncate(l, boxWidth) : l));
 }
 
 // Shorten an absolute path under the home directory to ~/...
@@ -395,10 +489,12 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
     // attached for the whole lifetime, so none can ever be duplicated.
     let mode = 'list';
     // Keypresses are queued and handled together on the next turn of the
-    // event loop. readline emits a paste (or an IME commit) as one keypress
-    // per character within a single tick, so a batch with printable keys is
-    // text: its spaces and line breaks never toggle or open anything, and the
-    // whole burst costs one search and one render.
+    // event loop. readline emits a paste (or an IME commit, or type-ahead
+    // over a slow link) as one keypress per character within a single tick,
+    // so a batch with printable keys is text: its spaces and line breaks
+    // never toggle or open anything, Backspace and Ctrl+U still edit it in
+    // order, Ctrl+C and Esc still close, and the whole burst costs one search
+    // and one render.
     let queue = [];
     let drainHandle = null;
     // Sanitized name / description / category label per plugin.
@@ -534,14 +630,18 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
       const placeholder = 'Search…';
 
       if (layout.kind === 'minimal') {
-        // `◆ ⌕ query            2 sel · 3/15`
-        const status = count ? `${selectedIds.size} sel · ${cursor + 1}/${count}` : `${selectedIds.size} sel · 0`;
-        const statusText = stringWidth(status) + 2 <= boxWidth - 6 ? status : '';
-        const room = Math.max(1, boxWidth - 4 - (statusText ? stringWidth(statusText) + 2 : 0));
+        // `◆ ⌕ query            2 sel · 3/15`. The query comes first: the
+        // status is shortened, then dropped, before the query is cut.
+        const width = Math.min(boxWidth, termWidth);
+        const position = count ? `${cursor + 1}/${count}` : '0';
+        const wanted = Math.min(stringWidth(query || placeholder), MIN_QUERY_ROOM);
+        const statusText = [`${selectedIds.size} sel · ${position}`, position]
+          .find((st) => width - 4 - stringWidth(st) - 2 >= wanted) || '';
+        const room = Math.max(1, width - 4 - (statusText ? stringWidth(statusText) + 2 : 0));
         const shown = query ? truncateStart(query, room) : truncate(placeholder, room);
         const pad = Math.max(0, room - stringWidth(shown));
         lines.push(`${V2_VIOLET('◆')} ⌕ ${query ? V2_CYAN(shown) : chalk.gray(shown)}${' '.repeat(pad)}${statusText ? '  ' + chalk.dim(statusText) : ''}`);
-        if (count === 0 && pageSize > 0) lines.push(`  ${chalk.yellow(truncate('No matching plugins found.', boxWidth - 2))}`);
+        if (count === 0 && pageSize > 0) lines.push(`  ${chalk.yellow(truncate('No matching plugins found.', width - 2))}`);
         for (let i = start; i < end; i++) renderItem(lines, results[i], i === cursor, boxWidth, 1);
         while (lines.length < 1 + pageSize) lines.push('');
         if (layout.footer) lines.push(`  ${footerLine(COMPACT_FOOTER_KEYS, boxWidth - 2)}`);
@@ -565,7 +665,7 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
         const listStart = lines.length;
         if (count === 0) {
           lines.push('');
-          lines.push(`     ${chalk.yellow('No matching plugins found.')}`);
+          lines.push(`     ${chalk.yellow(truncate('No matching plugins found.', Math.max(1, Math.min(boxWidth, termWidth) - 5)))}`);
         } else {
           lines.push(start > 0 ? `   ${chalk.gray('↑ more above')}` : '');
           for (let i = start; i < end; i++) renderItem(lines, results[i], i === cursor, boxWidth, layout.itemRows);
@@ -583,7 +683,7 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
 
       // Below ~24 columns the box is wider than the terminal; cut lines so
       // none wraps and the frame keeps exactly one row per line.
-      const frame = (boxWidth > termWidth ? lines.map((l) => truncate(l, termWidth)) : lines).join('\n');
+      const frame = lines.map((l) => (stringWidth(l) > termWidth ? truncate(l, termWidth) : l)).join('\n');
       write(eraseSequence() + frame);
       lastRows = getVisualRowCount(frame, termWidth);
     }
@@ -603,41 +703,26 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
           body = null;
         }
 
-        const choices = [];
-        if (!isInstalled) {
-          choices.push({
-            name: isSelected ? '○ Deselect this plugin' : '● Select this plugin for installation',
-            value: 'toggle'
-          });
-          choices.push({ name: '📥 Install this plugin immediately', value: 'install_single' });
-        }
-        if (selectedIds.size > 0) {
-          choices.push({
-            name: `📥 Install all ${selectedIds.size} selected plugin${selectedIds.size === 1 ? '' : 's'}`,
-            value: 'install_selected'
-          });
-        }
-        choices.push({ name: '⬅️ Go back to search', value: 'back' });
+        const termWidth = output.columns || 80;
+        const choices = detailActions({ isInstalled, isSelected, selectedCount: selectedIds.size, termWidth });
 
         write(CLEAR_SCREEN);
         lastRows = 0;
         write(SHOW_CURSOR);
         const detail = buildDetailLines(p, {
-          termWidth: output.columns || 80,
+          termWidth,
           rows: output.rows,
-          // The picker: message line, one row per choice, a blank line and
-          // the key help line (@inquirer/select).
-          reservedRows: choices.length + 3,
+          reservedRows: pickerRows(choices, termWidth),
           body,
           skillPath,
           isInstalled,
           isSelected,
           categoryLabel: getCategoryLabel(p, labels)
         });
-        write(detail.join('\n') + '\n');
+        if (detail.length) write(detail.join('\n') + '\n');
 
         try {
-          action = await promptAction({ message: 'Select action:', choices });
+          action = await promptAction({ message: ACTION_MESSAGE, choices });
         } catch (err) {
           if (isForceCloseError(err)) {
             finish(new Error('force closed'), undefined, { clearScreen: true });
@@ -672,6 +757,29 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
       render();
     }
 
+    function backspace(state) {
+      if (!query) return;
+      query = dropLastGrapheme(query);
+      state.queryChanged = true;
+    }
+
+    function clearQuery(state) {
+      if (!query) return;
+      query = '';
+      state.queryChanged = true;
+    }
+
+    // Typed or pasted text, in order: Backspace (DEL or BS) and Ctrl+U edit
+    // the query wherever they occur, so type-ahead such as "reacy⌫t" arriving
+    // in one read still reads "react" (real pastes never contain them).
+    function typeText(str, state) {
+      for (const part of str.split(/([\u007F\b\u0015])/)) {
+        if (part === '\u007F' || part === '\b') backspace(state);
+        else if (part === '\u0015') clearQuery(state);
+        else if (part) appendText(part, state);
+      }
+    }
+
     // Append typed or pasted text to the query. Line breaks and tabs separate
     // words; escape sequences and other control characters are dropped.
     function appendText(str, state) {
@@ -702,17 +810,21 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
         return;
       }
 
-      const isNavigation = NAVIGATION_KEYS.has(name);
-      if (!isNavigation && typeof str === 'string' && (pasted || Array.from(str).length > 1)) {
-        appendText(str, state); // pasted text, spaces and line breaks included
-        return;
-      }
-      if (pasted && !isNavigation) return; // stray escape sequences in a paste
-
       if (name === 'escape') {
         finish(null, null);
         return;
       }
+
+      const isNavigation = NAVIGATION_KEYS.has(name);
+      if (!isNavigation && (pasted || (typeof str === 'string' && Array.from(str).length > 1))) {
+        // Text (a paste, type-ahead or an IME commit): edits apply in order,
+        // but spaces and line breaks never toggle or open anything.
+        if (name === 'backspace') backspace(state);
+        else if (key.ctrl && name === 'u') clearQuery(state);
+        else if (typeof str === 'string') typeText(str, state);
+        return; // anything else: stray escape sequences
+      }
+
       if (name === 'tab') {
         finish(null, Array.from(selectedIds));
         return;
@@ -744,20 +856,14 @@ function interactiveSearchCheckbox(registry, installedIds, options = {}) {
           if (toggle(results[cursor])) state.dirty = true;
           return;
         case 'backspace':
-          if (query) {
-            query = dropLastGrapheme(query);
-            state.queryChanged = true;
-          }
+          backspace(state);
           return;
         default:
           break;
       }
 
       if (key.ctrl && name === 'u') {
-        if (query) {
-          query = '';
-          state.queryChanged = true;
-        }
+        clearQuery(state);
         return;
       }
 
@@ -817,7 +923,10 @@ module.exports = {
   // pure helpers
   computeWindow,
   computeLayout,
+  detailLayout,
   detailBodyLines,
+  detailActions,
+  pickerRows,
   loadCategoryLabels,
   getCategoryLabel,
   renderMarkdownLines,
