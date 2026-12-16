@@ -3,6 +3,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { validate } = require('./validate-plugin');
+const { generateRegistry } = require('./update-registry');
 
 const REPO = 'https://github.com/example/catalog';
 
@@ -45,6 +46,13 @@ function baseFixture() {
     curated: {
       'src-a--skills--one': { name: 'One', description: 'Curated one.' }
     }
+  };
+}
+
+function remoteEntry(id, source, relativeSkillDir, category) {
+  return {
+    id, name: path.basename(relativeSkillDir), description: 'Remote.', repository: `https://github.com/example/${source}`,
+    type: 'skill', source, relativeSkillDir, category
   };
 }
 
@@ -239,7 +247,10 @@ describe('validate: source caches', () => {
   it('stays silent when no cache exists (CI)', () => {
     const fx = baseFixture();
     fx.categories.assignments['src-a--skills--gone'] = 'devops';
-    expect(run(fx).warnings).toEqual([]);
+    fx.registry.plugins.push(remoteEntry('src-a--skills--gone', 'src-a', 'skills/gone', 'devops'));
+    const res = run(fx);
+    expect(res.errors).toEqual([]);
+    expect(res.warnings).toEqual([]);
   });
 
   it('warns about assignments that do not resolve in an existing cache', () => {
@@ -249,9 +260,15 @@ describe('validate: source caches', () => {
     });
     makeCache('src-m', { 'rules/foo-cursorrules-prompt-file.mdc': '---\ndescription: Rule.\n---\n' });
     const fx = baseFixture();
-    fx.categories.assignments['src-a--skills--nested--two'] = 'devops';
-    fx.categories.assignments['src-a--skills--gone'] = 'devops';
-    fx.categories.assignments['src-m--bar'] = 'devops';
+    // The registry was generated before upstream moved/removed two of them.
+    for (const [id, rel, source] of [
+      ['src-a--skills--nested--two', 'skills/nested/two', 'src-a'],
+      ['src-a--skills--gone', 'skills/gone', 'src-a'],
+      ['src-m--bar', 'rules/bar.mdc', 'src-m']
+    ]) {
+      fx.categories.assignments[id] = 'devops';
+      fx.registry.plugins.push(remoteEntry(id, source, rel, 'devops'));
+    }
     const { errors, warnings } = run(fx);
     expect(errors).toEqual([]);
     expect(warnings).toHaveLength(2);
@@ -263,6 +280,7 @@ describe('validate: source caches', () => {
     fs.mkdirSync(path.join(cacheRoot, 'src-a'), { recursive: true });
     const fx = baseFixture();
     fx.categories.assignments['src-a--skills--gone'] = 'devops';
+    fx.registry.plugins.push(remoteEntry('src-a--skills--gone', 'src-a', 'skills/gone', 'devops'));
     expect(run(fx).warnings).toEqual([]);
   });
 
@@ -270,6 +288,139 @@ describe('validate: source caches', () => {
     const fx = baseFixture();
     fx.categories.assignments['nowhere--skills--x'] = 'devops';
     expect(run(fx).warnings.some(w => w.includes('unknown source "nowhere"'))).toBe(true);
+  });
+});
+
+describe('validate: frontmatter is parsed like the registry generator', () => {
+  const tricky = {
+    // folded block scalar: the generator stores the trimmed, folded text
+    alpha: '---\nname: Alpha\ndescription: >\n  First line\n  continues here.\n---\n\n# Alpha\n',
+    // quoted name with padding: the generator trims it
+    beta: '---\nname: "Beta "\ndescription: Second skill.\n---\n\n# Beta\n',
+    // '---' inside a value does not end the block; only a line of its own does
+    gamma: '---\nname: Gamma\ndescription: "Use --- to separate sections."\n---\n\n# Gamma\n---\nMore text.\n'
+  };
+
+  function trickyFixture() {
+    const fx = baseFixture();
+    Object.assign(fx.plugins, tricky);
+    fx.categories.assignments.gamma = 'devops';
+    fx.registry.plugins[0].description = 'First line continues here.';
+    fx.registry.plugins.splice(2, 0, {
+      id: 'gamma', name: 'Gamma', description: 'Use --- to separate sections.', repository: REPO,
+      type: 'skill', source: 'local', category: 'devops'
+    });
+    return fx;
+  }
+
+  it('accepts block scalars, padded quoted names and --- inside a value', () => {
+    const res = run(trickyFixture());
+    expect(res.errors).toEqual([]);
+    expect(res.checkedSkills).toBe(3);
+  });
+
+  it('agrees with what `npm run registry` writes', async () => {
+    const fx = trickyFixture();
+    fx.registry = { schemaVersion: 1, plugins: [] };
+    writeFixture(fx);
+    makeCache('src-a', { 'skills/one/SKILL.md': skillMd('one', 'Remote.') });
+    makeCache('src-m', { 'rules/foo-cursorrules-prompt-file.mdc': '---\ndescription: Rule.\n---\n' });
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ repository: { url: `git+${REPO}.git` } }));
+
+    await generateRegistry({
+      registryPath: path.join(root, 'registry.json'),
+      sources: fx.sources,
+      cacheRoot,
+      categoriesPath: path.join(root, 'categories.json'),
+      curatedPath: path.join(root, 'curated-skills.json'),
+      localPluginsDir: path.join(root, 'plugins'),
+      packageJsonPath: path.join(root, 'package.json'),
+      log: null
+    });
+    const registry = JSON.parse(fs.readFileSync(path.join(root, 'registry.json'), 'utf8'));
+    expect(registry.plugins.find(p => p.id === 'beta').name).toBe('Beta');
+
+    const res = validate({ root, cacheRoot, allowNonAscii: false });
+    expect(res.errors).toEqual([]);
+    expect(res.warnings).toEqual([]);
+  });
+
+  it('still reports a stale registry entry after trimming', () => {
+    const fx = trickyFixture();
+    fx.registry.plugins[1].name = 'Beta ';
+    const { errors } = run(fx);
+    expect(errors).toEqual([expect.stringContaining('Name mismatch for ID "beta"')]);
+  });
+
+  it('reports an unterminated block, a YAML error and an empty name', () => {
+    const fx = baseFixture();
+    fx.plugins.open = '---\nname: Open\ndescription: Never closed.\n\n# Open\n';
+    fx.plugins.broken = '---\nname: [unclosed\ndescription: d\n---\n';
+    fx.plugins.blank = '---\nname: "  "\ndescription: d\n---\n';
+    Object.assign(fx.categories.assignments, { open: 'devops', broken: 'devops', blank: 'devops' });
+    const { errors } = run(fx);
+    expect(errors.some(e => e.startsWith('[open] Missing frontmatter block'))).toBe(true);
+    expect(errors.some(e => e.startsWith('[broken] YAML parsing error in frontmatter'))).toBe(true);
+    expect(errors.some(e => e.startsWith("[blank] Missing required 'name'"))).toBe(true);
+  });
+
+  it('treats names that differ only in case or padding as duplicates', () => {
+    const fx = baseFixture();
+    fx.plugins.beta = skillMd('"  ALPHA "', 'Second skill.');
+    const { errors } = run(fx);
+    expect(errors.some(e => e.includes('[beta] Duplicate human-readable name "ALPHA"'))).toBe(true);
+  });
+});
+
+describe('validate: registry.json <-> categories.json (offline)', () => {
+  it('flags a remote entry whose category differs from its assignment', () => {
+    const fx = baseFixture();
+    fx.registry.plugins[2].category = 'languages';
+    const { errors } = run(fx);
+    expect(errors).toEqual([expect.stringContaining('Category mismatch for ID "src-a--skills--one"')]);
+  });
+
+  it('flags a registry entry whose assignment was deleted without regenerating', () => {
+    const fx = baseFixture();
+    delete fx.categories.assignments['src-m--foo'];
+    const { errors } = run(fx);
+    expect(errors).toEqual([expect.stringContaining('Entry "src-m--foo" has no categories.json assignment')]);
+  });
+
+  it('flags an assignment of an enabled source that is missing from the registry', () => {
+    const fx = baseFixture();
+    fx.categories.assignments['src-a--skills--new'] = 'devops';
+    const { errors, warnings } = run(fx);
+    expect(errors).toEqual([expect.stringMatching(/Assignment "src-a--skills--new" .*has no registry\.json entry\. Please run "npm run registry"/)]);
+    expect(warnings).toEqual([]);
+  });
+
+  it('only warns about assignments of disabled sources', () => {
+    const fx = baseFixture();
+    fx.sources.push({ id: 'src-off', name: 'Off', url: 'https://github.com/example/off', enabled: false, builtin: true });
+    fx.categories.assignments['src-off--skills--x'] = 'devops';
+    const { errors, warnings } = run(fx);
+    expect(errors).toEqual([]);
+    expect(warnings).toEqual([expect.stringContaining('"src-off--skills--x" belongs to disabled source "src-off"')]);
+  });
+
+  it('flags registry entries from disabled or unconfigured sources', () => {
+    const fx = baseFixture();
+    fx.sources[2].enabled = false;
+    fx.categories.assignments['gone--skills--x'] = 'devops';
+    fx.registry.plugins.push(remoteEntry('gone--skills--x', 'gone', 'skills/x', 'devops'));
+    const { errors } = run(fx);
+    expect(errors.some(e => e.includes('"src-m--foo" comes from source "src-m", which is disabled'))).toBe(true);
+    expect(errors.some(e => e.includes('"gone--skills--x" comes from source "gone", which is not configured'))).toBe(true);
+  });
+
+  it('matches the longest source id when one id prefixes another', () => {
+    const fx = baseFixture();
+    fx.sources.push({ id: 'src-a--extra', name: 'Extra', url: 'https://github.com/example/extra', enabled: false, builtin: false });
+    fx.categories.assignments['src-a--extra--skills--x'] = 'devops';
+    const { errors, warnings } = run(fx);
+    expect(errors).toEqual([]);
+    expect(warnings).toEqual([expect.stringContaining('disabled source "src-a--extra"')]);
   });
 });
 

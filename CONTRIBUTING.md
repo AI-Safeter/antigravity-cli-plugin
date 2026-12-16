@@ -9,7 +9,7 @@ You need Node.js 20.19+ or 22.12+ and git.
 ```bash
 git clone https://github.com/<your-user>/antigravity-cli-plugin.git
 cd antigravity-cli-plugin
-npm ci                 # or ./setup.sh, which also checks your Node.js and git versions
+npm ci                 # or ./setup.sh, which also checks your Node.js version and that git is installed
 npm test               # unit tests (vitest); npm run test:watch to re-run on change
 npm run validate       # static checks on skills, registry, categories, and sources
 npm run ci             # npm test + npm run validate, as CI runs them
@@ -83,7 +83,8 @@ Instructions for the agent: what to look for, which commands to run, which patte
 ```
 
 - The file must start with a YAML frontmatter block. `name` and `description` are required; the manager ignores other keys, so keep them to a minimum.
-- `name` must be unique among bundled skills.
+- `name` must be unique among bundled skills (compared trimmed and case-insensitively). `npm run new-skill` refuses a name that is already taken.
+- The frontmatter ends at the first line that is exactly `---`. `npm run validate` reads it with the same parser as `npm run registry`, so values are compared after YAML parsing and trimming (block scalars such as `description: >` are fine).
 - If you edit `name` or `description` later, the matching `registry.json` entry must change too. `npm run validate` reports any mismatch; `npm run registry` regenerates the file.
 - **English only.** `npm run validate` fails on SKILL.md files that contain non-English (currently Korean/Hangul) text. For a deliberate exception, such as a skill about Korean localization, run the validator with `AG_ALLOW_NON_ASCII=1` and explain why in the PR.
 
@@ -130,7 +131,7 @@ find "${AG_PLUGIN_HOME:-$HOME/.antigravity}/cache/sources/example-skills" -name 
 
 Skill IDs are derived from paths inside the repository:
 
-- **SKILL.md folders**: `<sourceId>--<folder path relative to the repository root, with each / replaced by -->`, lowercased. Example: `skills/engineering/tdd/SKILL.md` in `mattpocock-skills` becomes `mattpocock-skills--skills--engineering--tdd`. The scan stops at the first folder that contains a SKILL.md and skips hidden folders.
+- **SKILL.md folders**: `<sourceId>--<folder path relative to the repository root, with each / replaced by -->`, lowercased. Example: `skills/engineering/tdd/SKILL.md` in `mattpocock-skills` becomes `mattpocock-skills--skills--engineering--tdd`. The scan stops at the first folder that contains a SKILL.md and skips hidden folders (names starting with `.`), except `.gemini`, which is scanned on purpose because some repositories keep their skills in `.gemini/skills/`.
 - **`.mdc` files** (`"format": "mdc"`): `<sourceId>--<file name without .mdc>`, with a trailing `-cursorrules-prompt-file`, `-cursorrules-pro`, or `-cursorrules` removed, lowercased. Examples: `rules/docker.mdc` becomes `awesome-cursorrules--docker`; `rules/angular-typescript-cursorrules-prompt-file.mdc` becomes `awesome-cursorrules--angular-typescript`.
 
 ### 3. Assign categories
@@ -152,7 +153,7 @@ Only assigned skills are included in the registry; the value must be one of the 
 
 ### 4. Regenerate and validate
 
-Run `npm run registry`, then `npm run validate`. With source caches present, the validator also warns about stale assignments (IDs that no longer match a skill in the cache, usually because the upstream repository moved a folder). Do not edit the skill, category, or source counts in `README.md` or `package.json`; maintainers update them at release.
+Run `npm run registry`, then `npm run validate`. Even without network or source caches, the validator checks that `registry.json` and `categories.json` agree: every registry entry needs an assignment with the same category, and every assignment of an enabled source needs a registry entry (if not, run `npm run registry`). Assignments of disabled or unknown sources only produce a warning. With source caches present, it also warns about stale assignments (IDs that no longer match a skill in the cache, usually because the upstream repository moved a folder). Do not edit the skill, category, or source counts in `README.md` or `package.json`; maintainers update them at release.
 
 ## Regenerating `registry.json`
 

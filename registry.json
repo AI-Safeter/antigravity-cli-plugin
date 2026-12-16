@@ -1045,6 +1045,16 @@
       "category": "workflow"
     },
     {
+      "id": "mattpocock-skills--skills--productivity--grilling",
+      "name": "grilling",
+      "description": "Grill the user relentlessly about a plan, decision, or idea. Use when the user wants to stress-test their thinking, or uses any 'grill' trigger phrases.",
+      "repository": "https://github.com/mattpocock/skills",
+      "type": "skill",
+      "source": "mattpocock-skills",
+      "relativeSkillDir": "skills/productivity/grilling",
+      "category": "workflow"
+    },
+    {
       "id": "mattpocock-skills--skills--productivity--handoff",
       "name": "handoff",
       "description": "Compact the current conversation into a handoff document for another agent to pick up.",
@@ -1382,16 +1392,6 @@
       "type": "skill",
       "source": "compound-engineering-plugin",
       "relativeSkillDir": "skills/ce-compound",
-      "category": "workflow"
-    },
-    {
-      "id": "compound-engineering-plugin--skills--ce-compound-refresh",
-      "name": "ce-compound-refresh",
-      "description": "Old name for refreshing learnings, which now lives in `ce-compound`. Use only when a prompt or standing instruction names `ce-compound-refresh`; use `ce-compound` for every other learnings audit.",
-      "repository": "https://github.com/EveryInc/compound-engineering-plugin",
-      "type": "skill",
-      "source": "compound-engineering-plugin",
-      "relativeSkillDir": "skills/ce-compound-refresh",
       "category": "workflow"
     },
     {

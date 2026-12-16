@@ -8,8 +8,8 @@
 
 const fs = require('fs');
 const path = require('path');
-const yaml = require('js-yaml');
 const { CACHE_SOURCES_DIR, NEW_SOURCE_ID_RE } = require('../src/core/paths');
+const { FRONTMATTER_RE, readSkillMeta } = require('../src/core/frontmatter');
 
 const DEFAULT_ROOT = path.join(__dirname, '..');
 const FOLDER_RE = /^[a-z0-9-]+$/;
@@ -37,16 +37,6 @@ function readJson(file) {
   }
 }
 
-function readFrontmatter(content) {
-  const match = content.match(/^---([\s\S]*?)---/);
-  if (!match) return { missing: true };
-  try {
-    return { data: yaml.load(match[1]) };
-  } catch (err) {
-    return { error: err.message };
-  }
-}
-
 // --- skill id derivation (mirrors scripts/update-registry.js) ---------------
 
 function walkSkillDirs(dir, results = []) {
@@ -60,7 +50,7 @@ function walkSkillDirs(dir, results = []) {
     if (entry.name.startsWith('.') && entry.name !== '.gemini') continue;
     if (!entry.isDirectory()) continue; // symlinks are not followed
     const full = path.join(dir, entry.name);
-    if (fs.existsSync(path.join(full, 'SKILL.md'))) results.push(full);
+    if (isRegularFile(path.join(full, 'SKILL.md'))) results.push(full);
     else walkSkillDirs(full, results);
   }
   return results;
@@ -102,6 +92,14 @@ function collectSourceSkillIds(source, cacheDir) {
     }
   }
   return ids;
+}
+
+function isRegularFile(file) {
+  try {
+    return fs.lstatSync(file).isFile();
+  } catch (err) {
+    return false;
+  }
 }
 
 function isCachePopulated(cacheDir) {
@@ -147,38 +145,39 @@ function checkPlugins(pluginsDir, report, opts) {
       continue;
     }
 
-    // 3-4. Frontmatter presence + YAML parse
-    const fm = readFrontmatter(content);
-    if (fm.missing) {
-      report.error(`[${folder}] Missing frontmatter block. SKILL.md must start with ---.`);
+    // 3-4. Frontmatter presence + YAML parse. readSkillMeta() is the parser
+    // the registry generator uses, so the name/description compared against
+    // registry.json below are exactly the values `npm run registry` writes.
+    const meta = readSkillMeta(content);
+    if (!FRONTMATTER_RE.test(content)) {
+      report.error(`[${folder}] Missing frontmatter block. SKILL.md must start with a line containing only ---, and the block must end with one.`);
       continue;
     }
-    if (fm.error) {
-      report.error(`[${folder}] YAML parsing error in frontmatter: ${fm.error}`);
+    if (meta.error) {
+      report.error(`[${folder}] YAML parsing error in frontmatter: ${meta.error.message}`);
       continue;
     }
-    const frontmatter = fm.data;
-    if (!isPlainObject(frontmatter)) {
+    if (!meta.hasFrontmatter) {
       report.error(`[${folder}] Frontmatter is not a valid YAML object.`);
       continue;
     }
 
-    // 5. Required fields
-    if (!frontmatter.name) {
-      report.error(`[${folder}] Missing required 'name' field in frontmatter.`);
+    // 5. Required fields (trimmed, non-empty scalars)
+    if (!meta.name) {
+      report.error(`[${folder}] Missing required 'name' field in frontmatter (must be a non-empty string).`);
     } else {
-      const cleanName = String(frontmatter.name).trim().toLowerCase();
+      const cleanName = meta.name.toLowerCase();
       if (seenNames.has(cleanName)) {
-        report.error(`[${folder}] Duplicate human-readable name "${frontmatter.name}" found (already used by plugins/${seenNames.get(cleanName)}).`);
+        report.error(`[${folder}] Duplicate human-readable name "${meta.name}" found (already used by plugins/${seenNames.get(cleanName)}).`);
       } else {
         seenNames.set(cleanName, folder);
       }
     }
-    if (!frontmatter.description) {
-      report.error(`[${folder}] Missing required 'description' field in frontmatter.`);
+    if (!meta.description) {
+      report.error(`[${folder}] Missing required 'description' field in frontmatter (must be a non-empty string).`);
     }
-    if (frontmatter.name && frontmatter.description) {
-      diskSkills.set(folder, { name: frontmatter.name, description: frontmatter.description });
+    if (meta.name && meta.description) {
+      diskSkills.set(folder, { name: meta.name, description: meta.description });
     }
 
     // 6. English-only enforcement (Hangul detection).
@@ -304,8 +303,26 @@ function loadRegistry(root, report) {
   return null;
 }
 
-function checkRegistry(registry, diskSkills, categories, report) {
-  if (registry.length === 0 && diskSkills.size > 0) {
+const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+
+// The source a categories.json assignment belongs to: "local" for a bundled
+// plugins/<id> folder, otherwise the longest configured source id followed by
+// "--". Returns { sourceId, source } (source undefined when not configured) or
+// null for an id with neither a folder nor a source prefix.
+function assignmentSource(skillId, folders, sourceById) {
+  if (folders.has(skillId)) return { sourceId: 'local', source: sourceById.get('local') };
+  let best = null;
+  for (const id of sourceById.keys()) {
+    if (id === 'local' || !skillId.startsWith(`${id}--`)) continue;
+    if (!best || id.length > best.length) best = id;
+  }
+  if (best) return { sourceId: best, source: sourceById.get(best) };
+  const sep = skillId.indexOf('--');
+  return sep === -1 ? null : { sourceId: skillId.slice(0, sep), source: undefined };
+}
+
+function checkRegistry(registry, { diskSkills, skillFolders, categories, sources }, report) {
+  if (registry.length === 0 && skillFolders.length > 0) {
     report.error('[registry] registry.json is empty or missing, but skills exist on disk.');
     return;
   }
@@ -338,17 +355,46 @@ function checkRegistry(registry, diskSkills, categories, report) {
     if (regSkill.description !== diskSkill.description) {
       report.error(`[registry] Description mismatch for ID "${id}". registry.json description: "${regSkill.description}", SKILL.md description: "${diskSkill.description}". Please run "npm run registry".`);
     }
-    const assigned = categories && categories.assignments[id];
-    if (assigned && regSkill.category !== assigned) {
-      report.error(`[registry] Category mismatch for ID "${id}". registry.json category: "${regSkill.category}", categories.json: "${assigned}". Please run "npm run registry".`);
+  }
+
+  const folders = new Set(skillFolders);
+  const sourceById = new Map((sources || []).map(s => [s.id, s]));
+  for (const regSkill of regMap.values()) {
+    if (!regSkill.source || regSkill.source === 'local') {
+      if (!folders.has(regSkill.id)) {
+        report.error(`[registry] Orphaned registry entry found for skill ID: "${regSkill.id}" (no corresponding folder in plugins/). Please run "npm run registry".`);
+      }
+      continue;
+    }
+    // Remote skills are not on disk here, but the generator only emits skills
+    // of enabled sources.
+    if (!sources) continue;
+    const source = sourceById.get(regSkill.source);
+    if (!source || !source.enabled) {
+      report.error(`[registry] Entry "${regSkill.id}" comes from source "${regSkill.source}", which is ${source ? 'disabled' : 'not configured'} in sources.json. Please run "npm run registry".`);
     }
   }
 
+  // registry.json <-> categories.json. With assignments present they decide
+  // which skills the generator keeps and their category, so both directions
+  // can be checked offline, without the upstream caches.
+  if (!categories || Object.keys(categories.assignments).length === 0) return;
+  const { assignments } = categories;
+
   for (const regSkill of regMap.values()) {
-    if (regSkill.source && regSkill.source !== 'local') continue; // remote skills are not on disk here
-    if (!diskSkills.has(regSkill.id)) {
-      report.error(`[registry] Orphaned registry entry found for skill ID: "${regSkill.id}" (no corresponding folder in plugins/). Please run "npm run registry".`);
+    if (!hasOwn(assignments, regSkill.id)) {
+      report.error(`[registry] Entry "${regSkill.id}" has no categories.json assignment, so the generator would drop it. Please run "npm run registry" (or add the assignment).`);
+    } else if (regSkill.category !== assignments[regSkill.id]) {
+      report.error(`[registry] Category mismatch for ID "${regSkill.id}". registry.json category: "${regSkill.category}", categories.json: "${assignments[regSkill.id]}". Please run "npm run registry".`);
     }
+  }
+
+  if (!sources) return; // enabled state unknown; sources.json errors are already reported
+  for (const skillId of Object.keys(assignments)) {
+    if (regMap.has(skillId) || folders.has(skillId)) continue; // bundled skills: checked above
+    const owner = assignmentSource(skillId, folders, sourceById);
+    if (!owner || !owner.source || !owner.source.enabled) continue; // warned in checkAssignments
+    report.error(`[registry] Assignment "${skillId}" (enabled source "${owner.sourceId}") has no registry.json entry. Please run "npm run registry"; if the skill was moved or removed upstream, re-point or remove the assignment.`);
   }
 }
 
@@ -357,7 +403,7 @@ function checkAssignments({ categories, sources, skillFolders, cacheRoot }, repo
 
   // Every bundled skill needs an assignment, or the generator drops it.
   for (const folder of skillFolders) {
-    if (!Object.prototype.hasOwnProperty.call(categories.assignments, folder)) {
+    if (!hasOwn(categories.assignments, folder)) {
       report.error(`[categories] Bundled skill plugins/${folder} has no category assignment, so it is left out of registry.json. Add "${folder}" to categories.json assignments.`);
     }
   }
@@ -366,14 +412,19 @@ function checkAssignments({ categories, sources, skillFolders, cacheRoot }, repo
   const remoteBySource = new Map();
   for (const skillId of Object.keys(categories.assignments)) {
     if (folders.has(skillId)) continue;
-    const sep = skillId.indexOf('--');
-    if (sep === -1) {
+    const owner = assignmentSource(skillId, folders, sourceById);
+    if (!owner) {
       report.warn(`[categories] Assignment "${skillId}" has no plugins/${skillId} folder and no source prefix; it will never resolve.`);
       continue;
     }
-    const sourceId = skillId.slice(0, sep);
-    if (sources && !sourceById.has(sourceId)) {
+    const { sourceId, source } = owner;
+    if (!sources) continue;
+    if (!source) {
       report.warn(`[categories] Assignment "${skillId}" refers to unknown source "${sourceId}".`);
+      continue;
+    }
+    if (!source.enabled) {
+      report.warn(`[categories] Assignment "${skillId}" belongs to disabled source "${sourceId}"; it stays out of registry.json until the source is enabled in sources.json.`);
       continue;
     }
     if (!remoteBySource.has(sourceId)) remoteBySource.set(sourceId, []);
@@ -429,7 +480,7 @@ function validate({
   const sources = loadSources(root, report);
   const registry = loadRegistry(root, report);
 
-  if (registry) checkRegistry(registry, diskSkills, categories, report);
+  if (registry) checkRegistry(registry, { diskSkills, skillFolders, categories, sources }, report);
   if (categories) checkAssignments({ categories, sources, skillFolders, cacheRoot }, report);
   checkCurated(root, report);
 

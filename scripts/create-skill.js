@@ -12,6 +12,7 @@ const fs = require('fs');
 const path = require('path');
 const { parseArgs } = require('node:util');
 const yaml = require('js-yaml');
+const { readSkillMeta } = require('../src/core/frontmatter');
 
 const DEFAULT_ROOT = path.join(__dirname, '..');
 const DEFAULT_REPOSITORY = 'https://github.com/AI-Safeter/antigravity-cli-plugin';
@@ -59,11 +60,39 @@ function validateId(id, root) {
   return true;
 }
 
-// The registry generator finds frontmatter with /^---([\s\S]*?)---/, so a
-// literal '---' inside a value would truncate it.
-function validateName(name) {
+// Display names of the bundled skills, read with the parser the registry
+// generator and the validator use: Map<lowercased trimmed name, folder>.
+function bundledSkillNames(root) {
+  const names = new Map();
+  const pluginsDir = path.join(root, 'plugins');
+  let folders;
+  try {
+    folders = fs.readdirSync(pluginsDir).sort();
+  } catch (err) {
+    return names;
+  }
+  for (const folder of folders) {
+    let content;
+    try {
+      content = fs.readFileSync(path.join(pluginsDir, folder, 'SKILL.md'), 'utf8');
+    } catch (err) {
+      continue;
+    }
+    const { name } = readSkillMeta(content);
+    if (name && !names.has(name.toLowerCase())) names.set(name.toLowerCase(), folder);
+  }
+  return names;
+}
+
+// ag-plugin's own parser only ends the frontmatter at a line that is exactly
+// '---', but simpler SKILL.md readers stop at the first '---' anywhere, so
+// keep it out of the values we generate.
+function validateName(name, root = DEFAULT_ROOT) {
   if (!name || !String(name).trim()) return 'Name is required.';
   if (String(name).includes('---')) return "Name must not contain '---'.";
+  // `npm run validate` requires unique names (trimmed, case-insensitive).
+  const owner = bundledSkillNames(root).get(String(name).trim().toLowerCase());
+  if (owner) return `The name "${String(name).trim()}" is already used by plugins/${owner}. Choose a different name.`;
   return true;
 }
 
@@ -130,7 +159,7 @@ function createSkill({ root = DEFAULT_ROOT, id, name, description, category } = 
 
   for (const check of [
     validateId(id, root),
-    validateName(name),
+    validateName(name, root),
     validateDescription(description),
     validateCategory(category, root)
   ]) {
@@ -202,7 +231,7 @@ async function promptMissing(values, root) {
   // Fail fast on bad flags instead of prompting for the rest first.
   const validators = {
     id: (v) => validateId(v, root),
-    name: validateName,
+    name: (v) => validateName(v, root),
     description: validateDescription,
     category: (v) => validateCategory(v, root)
   };
@@ -227,7 +256,7 @@ async function promptMissing(values, root) {
   if (answers.name === undefined) {
     answers.name = await input({
       message: 'Enter human-readable name (e.g., Redis Caching):',
-      validate: validateName
+      validate: (val) => validateName(val, root)
     });
   }
   if (answers.description === undefined) {

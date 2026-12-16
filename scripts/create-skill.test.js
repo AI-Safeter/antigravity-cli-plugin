@@ -2,8 +2,8 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const yaml = require('js-yaml');
 const { createSkill, parseCliArgs } = require('./create-skill');
+const { readSkillMeta } = require('../src/core/frontmatter');
 const { validate } = require('./validate-plugin');
 
 const REPO = 'https://github.com/example/catalog';
@@ -81,8 +81,9 @@ describe('createSkill', () => {
     createSkill({ root, id: 'beta', name, description, category: 'languages' });
 
     const content = read('plugins/beta/SKILL.md');
-    const fm = yaml.load(content.match(/^---([\s\S]*?)---/)[1]);
-    expect(fm).toEqual({ name, description });
+    const meta = readSkillMeta(content);
+    expect(meta.error).toBeUndefined();
+    expect(meta.data).toEqual({ name, description });
     expect(content).toContain(`# ${name}`);
   });
 
@@ -135,6 +136,22 @@ describe('createSkill', () => {
     expect(() => createSkill({ root, id: 'beta', name: 'B', description: 'd', category: 'nope' })).toThrow(/Unknown category "nope"/);
 
     expect(snapshot()).toEqual(before);
+  });
+
+  it('rejects a display name already used by a bundled skill (trimmed, case-insensitive)', () => {
+    // The existing name is padded and quoted; the parser trims it, like the validator.
+    fs.writeFileSync(path.join(root, 'plugins', 'gamma', 'SKILL.md'), '---\nname: " Gamma "\ndescription: Third.\n---\n');
+    const snapshot = () => [read('categories.json'), read('registry.json'), fs.readdirSync(path.join(root, 'plugins')).join(',')];
+    const before = snapshot();
+
+    for (const name of ['alpha', '  ALPHA ', 'gamma']) {
+      expect(() => createSkill({ root, id: 'alpha2', name, description: 'd', category: 'devops' }))
+        .toThrow(/already used by plugins\/(alpha|gamma)/);
+    }
+    expect(snapshot()).toEqual(before);
+
+    createSkill({ root, id: 'alpha2', name: 'Alpha 2', description: 'd', category: 'devops' });
+    expect(fs.existsSync(path.join(root, 'plugins', 'alpha2', 'SKILL.md'))).toBe(true);
   });
 });
 
