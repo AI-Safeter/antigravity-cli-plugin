@@ -9,7 +9,7 @@
 const fs = require('fs');
 const path = require('path');
 const { CACHE_SOURCES_DIR, NEW_SOURCE_ID_RE } = require('../src/core/paths');
-const { FRONTMATTER_RE, readSkillMeta } = require('../src/core/frontmatter');
+const { FRONTMATTER_RE, readSkillMeta, stringField } = require('../src/core/frontmatter');
 
 const DEFAULT_ROOT = path.join(__dirname, '..');
 const FOLDER_RE = /^[a-z0-9-]+$/;
@@ -446,16 +446,55 @@ function checkAssignments({ categories, sources, skillFolders, cacheRoot }, repo
   }
 }
 
-function checkCurated(root, report) {
+// curated-skills.json overrides the name and description of SKILL.md folder
+// skills from upstream sources when the registry is generated (bundled and
+// single-file .mdc skills are never curated). So a curated id that is in
+// registry.json must carry the curated values there, and one that is not is
+// dead curation: nothing applies it.
+function checkCurated(root, registry, report) {
   const res = readJson(path.join(root, 'curated-skills.json'));
   if (!res.exists) return;
   if (res.error || !isPlainObject(res.data)) {
     report.error(`[curated] curated-skills.json must be a JSON object${res.error ? ` (${res.error})` : ''}.`);
     return;
   }
+
+  // An unreadable or empty registry is reported on its own; comparing every
+  // curated id against it would only add noise.
+  const regMap = new Map();
+  for (const entry of registry || []) {
+    if (entry && typeof entry.id === 'string' && !regMap.has(entry.id)) regMap.set(entry.id, entry);
+  }
+  const compare = regMap.size > 0;
+
   for (const [id, entry] of Object.entries(res.data)) {
     if (!isPlainObject(entry) || !isNonEmptyString(entry.name) || !isNonEmptyString(entry.description)) {
       report.warn(`[curated] Entry "${id}" should have a non-empty name and description.`);
+    }
+    if (!compare) continue;
+
+    const regSkill = regMap.get(id);
+    if (!regSkill) {
+      report.warn(`[curated] Entry "${id}" matches no registry.json entry, so it has no effect. Remove it, or re-point it if the skill moved upstream.`);
+      continue;
+    }
+    if (!regSkill.source || regSkill.source === 'local') {
+      report.warn(`[curated] Entry "${id}" is a bundled skill, which curated-skills.json does not apply to. Edit plugins/${id}/SKILL.md instead.`);
+      continue;
+    }
+    if (regSkill.relativeSkillFile) {
+      report.warn(`[curated] Entry "${id}" is a single-file (.mdc) skill, which curated-skills.json does not apply to. Remove it.`);
+      continue;
+    }
+    if (!isPlainObject(entry)) continue;
+
+    for (const field of ['name', 'description']) {
+      // The generator falls back to the SKILL.md frontmatter when the curated
+      // value is missing or blank; that can only be checked with the cache.
+      const curatedValue = stringField(entry[field]);
+      if (curatedValue === null || regSkill[field] === curatedValue) continue;
+      const label = field === 'name' ? 'Name' : 'Description';
+      report.error(`[curated] ${label} mismatch for ID "${id}". registry.json ${field}: ${JSON.stringify(regSkill[field])}, curated-skills.json: ${JSON.stringify(curatedValue)}. Please run "npm run registry".`);
     }
   }
 }
@@ -482,7 +521,7 @@ function validate({
 
   if (registry) checkRegistry(registry, { diskSkills, skillFolders, categories, sources }, report);
   if (categories) checkAssignments({ categories, sources, skillFolders, cacheRoot }, report);
-  checkCurated(root, report);
+  checkCurated(root, registry, report);
 
   return { errors, warnings, checkedSkills };
 }

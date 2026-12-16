@@ -4,7 +4,7 @@ Thanks for helping improve `ag-plugin`, the plugin manager for `antigravity-cli`
 
 ## Development setup
 
-You need Node.js 20.19+ or 22.12+ and git.
+You need Node.js 20.19+, 22.13+, or 23.5 or later, and git.
 
 ```bash
 git clone https://github.com/<your-user>/antigravity-cli-plugin.git
@@ -21,12 +21,12 @@ Run the CLI from your checkout with `node src/ag-plugin-v2.js` (dashboard) or `n
 
 | Path | Contents |
 |---|---|
-| `src/` | The CLI: entry point `ag-plugin-v2.js`, `cli/` (non-interactive commands), `core/` (shared engine: paths, sources, sync, install), `ui/` (dashboard screens), `utils/` (helpers). |
+| `src/` | The CLI: entry point `ag-plugin-v2.js` (dashboard), `cli/` (non-interactive commands and output), `core/` (shared engine: paths, sources and sync, git, registry, search), `ui/` (search screen and terminal text helpers), `utils/installer.js` (install, update, uninstall). |
 | `scripts/` | `update-registry.js` (`npm run registry`), `validate-plugin.js` (`npm run validate`), `create-skill.js` (`npm run new-skill`). |
 | `plugins/<id>/SKILL.md` | Bundled skills, shipped inside the npm package. |
 | `sources.json` | Builtin upstream sources. |
 | `categories.json` | Category definitions and the skill-to-category assignments that decide what is in the catalog. |
-| `curated-skills.json` | Optional name/description overrides for upstream skills. |
+| `curated-skills.json` | Optional name/description overrides for upstream SKILL.md folder skills. |
 | `registry.json` | The generated catalog shipped with the package. Do not edit it by hand. |
 
 ### Testing in a sandbox
@@ -142,7 +142,7 @@ Add each skill you want in the catalog to `assignments` in `categories.json`:
 "example-skills--skills--redis-caching": "databases"
 ```
 
-Only assigned skills are included in the registry; the value must be one of the `categories[].id` entries. To override an upstream skill's display name or description, add it to `curated-skills.json`:
+Only assigned skills of builtin sources are included in the registry; the value must be one of the `categories[].id` entries. (Sources that users add themselves are indexed in full, under the `custom` category unless an assignment says otherwise, so `custom` normally has no assignments.) To override an upstream skill's display name or description, add it to `curated-skills.json`:
 
 ```json
 "example-skills--skills--redis-caching": {
@@ -151,9 +151,11 @@ Only assigned skills are included in the registry; the value must be one of the 
 }
 ```
 
+Curation applies to SKILL.md folder skills of upstream sources only; for a bundled skill, edit its SKILL.md, and `.mdc` skills cannot be curated. Regenerate the registry after editing `curated-skills.json`.
+
 ### 4. Regenerate and validate
 
-Run `npm run registry`, then `npm run validate`. Even without network or source caches, the validator checks that `registry.json` and `categories.json` agree: every registry entry needs an assignment with the same category, and every assignment of an enabled source needs a registry entry (if not, run `npm run registry`). Assignments of disabled or unknown sources only produce a warning. With source caches present, it also warns about stale assignments (IDs that no longer match a skill in the cache, usually because the upstream repository moved a folder). Do not edit the skill, category, or source counts in `README.md` or `package.json`; maintainers update them at release.
+Run `npm run registry`, then `npm run validate`. Even without network or source caches, the validator checks that `registry.json` and `categories.json` agree: every registry entry needs an assignment with the same category, and every assignment of an enabled source needs a registry entry (if not, run `npm run registry`). Assignments of disabled or unknown sources only produce a warning. It also checks that every curated skill in `registry.json` has the name and description from `curated-skills.json`, and warns about curated IDs that are not in the registry (dead curation: re-point or remove them). With source caches present, it also warns about stale assignments (IDs that no longer match a skill in the cache, usually because the upstream repository moved a folder). Do not edit the skill, category, or source counts in `README.md` or `package.json`; maintainers update them at release.
 
 ## Regenerating `registry.json`
 

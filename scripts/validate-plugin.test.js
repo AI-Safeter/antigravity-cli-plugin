@@ -39,7 +39,8 @@ function baseFixture() {
       plugins: [
         { id: 'alpha', name: 'Alpha', description: 'First skill.', repository: REPO, type: 'skill', source: 'local', category: 'languages' },
         { id: 'beta', name: 'Beta', description: 'Second skill.', repository: REPO, type: 'skill', source: 'local', category: 'devops' },
-        { id: 'src-a--skills--one', name: 'one', description: 'Remote.', repository: 'https://github.com/example/a', type: 'skill', source: 'src-a', relativeSkillDir: 'skills/one', category: 'devops' },
+        // Curated below, so it carries the curated name and description.
+        { id: 'src-a--skills--one', name: 'One', description: 'Curated one.', repository: 'https://github.com/example/a', type: 'skill', source: 'src-a', relativeSkillDir: 'skills/one', category: 'devops' },
         { id: 'src-m--foo', name: 'Foo', description: 'Rule.', repository: 'https://github.com/example/m', type: 'skill', source: 'src-m', relativeSkillFile: 'rules/foo-cursorrules-prompt-file.mdc', category: 'languages' }
       ]
     },
@@ -200,6 +201,14 @@ describe('validate: categories.json', () => {
     const res = run(fx);
     expect(res.errors).toEqual([]);
     expect(res.warnings.some(w => w.includes('"vanished" has no plugins/vanished folder'))).toBe(true);
+  });
+
+  it('accepts a category that has no assignments or registry entries yet', () => {
+    const fx = baseFixture();
+    fx.categories.categories.push({ id: 'custom', label: 'Custom Sources', order: 3 });
+    const res = run(fx);
+    expect(res.errors).toEqual([]);
+    expect(res.warnings).toEqual([]);
   });
 
   it('reports a malformed file instead of throwing', () => {
@@ -434,14 +443,99 @@ describe('validate: curated-skills.json', () => {
     expect(warnings).toContain('[curated] Entry "src-a--skills--other" should have a non-empty name and description.');
     expect(warnings).toContain('[curated] Entry "src-a--skills--third" should have a non-empty name and description.');
   });
+
+  it('flags a registry entry whose name or description differs from its curation', () => {
+    const fx = baseFixture();
+    fx.registry.plugins[2].name = 'one';
+    fx.registry.plugins[2].description = 'Remote.';
+    const { errors, warnings } = run(fx);
+    expect(errors).toEqual([
+      '[curated] Name mismatch for ID "src-a--skills--one". registry.json name: "one", curated-skills.json: "One". Please run "npm run registry".',
+      '[curated] Description mismatch for ID "src-a--skills--one". registry.json description: "Remote.", curated-skills.json: "Curated one.". Please run "npm run registry".'
+    ]);
+    expect(warnings).toEqual([]);
+  });
+
+  it('compares curated values the way the generator applies them (trimmed, blank falls back)', () => {
+    const fx = baseFixture();
+    // Padded values are trimmed; a blank description keeps the SKILL.md one,
+    // which cannot be checked without the source cache.
+    fx.curated['src-a--skills--one'] = { name: '  One ', description: '  ' };
+    fx.registry.plugins[2].description = 'Remote.';
+    const { errors, warnings } = run(fx);
+    expect(errors).toEqual([]);
+    expect(warnings).toEqual(['[curated] Entry "src-a--skills--one" should have a non-empty name and description.']);
+  });
+
+  it('only warns about curated ids that are not in the registry (dead curation)', () => {
+    const fx = baseFixture();
+    fx.curated['src-a--skills--moved'] = { name: 'Moved', description: 'Gone from the registry.' };
+    const { errors, warnings } = run(fx);
+    expect(errors).toEqual([]);
+    expect(warnings).toEqual([expect.stringContaining('[curated] Entry "src-a--skills--moved" matches no registry.json entry')]);
+  });
+
+  it('warns that bundled and .mdc skills are not curated instead of reporting a mismatch', () => {
+    const fx = baseFixture();
+    fx.curated.alpha = { name: 'Other Alpha', description: 'Other.' };
+    fx.curated['src-m--foo'] = { name: 'Other Foo', description: 'Other.' };
+    const { errors, warnings } = run(fx);
+    expect(errors).toEqual([]);
+    expect(warnings).toHaveLength(2);
+    expect(warnings[0]).toContain('[curated] Entry "alpha" is a bundled skill');
+    expect(warnings[1]).toContain('[curated] Entry "src-m--foo" is a single-file (.mdc) skill');
+  });
+
+  it('does not compare against a missing registry', () => {
+    const fx = baseFixture();
+    fx.plugins = {};
+    fx.categories.assignments = {};
+    fx.registry = undefined;
+    const { errors, warnings } = run(fx);
+    expect(errors).toEqual([]);
+    expect(warnings).toEqual([]);
+  });
+
+  it('agrees with what `npm run registry` writes for curated skills', async () => {
+    const fx = baseFixture();
+    fx.curated['src-a--skills--one'] = { name: ' One ', description: 'Curated one.' };
+    fx.registry = { schemaVersion: 1, plugins: [] };
+    writeFixture(fx);
+    makeCache('src-a', { 'skills/one/SKILL.md': skillMd('one', 'Remote.') });
+    makeCache('src-m', { 'rules/foo-cursorrules-prompt-file.mdc': '---\ndescription: Rule.\n---\n' });
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ repository: { url: `git+${REPO}.git` } }));
+
+    await generateRegistry({
+      registryPath: path.join(root, 'registry.json'),
+      sources: fx.sources,
+      cacheRoot,
+      categoriesPath: path.join(root, 'categories.json'),
+      curatedPath: path.join(root, 'curated-skills.json'),
+      localPluginsDir: path.join(root, 'plugins'),
+      packageJsonPath: path.join(root, 'package.json'),
+      log: null
+    });
+    const registry = JSON.parse(fs.readFileSync(path.join(root, 'registry.json'), 'utf8'));
+    expect(registry.plugins.find(p => p.id === 'src-a--skills--one')).toMatchObject({ name: 'One', description: 'Curated one.' });
+
+    const res = validate({ root, cacheRoot, allowNonAscii: false });
+    expect(res.errors).toEqual([]);
+    expect(res.warnings).toEqual([]);
+  });
 });
 
 describe('validate: shipped catalog', () => {
   it('has consistent plugins, categories, sources and curated data', () => {
-    // registry.json is regenerated from upstream caches, so its errors are
-    // checked by `npm run validate` rather than pinned here.
+    // registry.json is regenerated from upstream caches, so its errors (and
+    // its agreement with curated-skills.json) are checked by
+    // `npm run validate` rather than pinned here.
     const res = validate({ root: path.join(__dirname, '..'), cacheRoot });
-    expect(res.errors.filter(e => !e.startsWith('[registry]'))).toEqual([]);
+    expect(res.errors.filter(e => !e.startsWith('[registry]') && !e.startsWith('[curated]'))).toEqual([]);
     expect(res.checkedSkills).toBeGreaterThan(0);
+  });
+
+  it('defines the Custom Sources category that custom sources are indexed under', () => {
+    const { categories } = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'categories.json'), 'utf8'));
+    expect(categories.find(c => c.id === 'custom')).toMatchObject({ label: 'Custom Sources' });
   });
 });

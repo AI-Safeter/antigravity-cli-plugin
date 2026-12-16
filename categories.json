@@ -79,6 +79,11 @@
       "id": "documents",
       "label": "Documents & Creative",
       "order": 16
+    },
+    {
+      "id": "custom",
+      "label": "Custom Sources",
+      "order": 17
     }
   ],
   "assignments": {

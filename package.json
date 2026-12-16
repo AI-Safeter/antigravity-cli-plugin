@@ -1,13 +1,13 @@
 {
   "name": "@beidawuli/antigravity-plugin-manager",
   "version": "3.4.0",
-  "description": "Antigravity-CLI Plugin. 306 community agent skills aggregated from 12 popular open-source repositories, one-command install.",
+  "description": "Plugin manager for antigravity-cli: 306 agent skills, 269 from 12 open-source repositories plus 37 bundled, with one-command install.",
   "main": "src/ag-plugin-v2.js",
   "bin": {
     "ag-plugin": "src/ag-plugin-v2.js"
   },
   "engines": {
-    "node": "^20.19.0 || >=22.12.0"
+    "node": "^20.19.0 || ^22.13.0 || >=23.5.0"
   },
   "scripts": {
     "test": "vitest run",

@@ -26,10 +26,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 20.19.0 is the minimum in package.json "engines": the CLI require()s
-        # ESM-only dependencies (@clack/prompts, @inquirer/prompts), which needs
-        # require(esm) support (Node 20.19+ / 22.12+). Vitest 4 needs it too.
-        node-version: ['20.19.0', '22.x', '24.x']
+        # package.json "engines" is ^20.19.0 || ^22.13.0 || >=23.5.0: the CLI
+        # require()s ESM-only dependencies (@clack/prompts, @inquirer/prompts),
+        # which needs require(esm) without an ExperimentalWarning (22.12 and
+        # 23.0-23.4 still print one). 20.19.0 and 22.13.0 are the minimums of
+        # their release lines. Vitest 4 needs require(esm) too.
+        node-version: ['20.19.0', '22.13.0', '22.x', '24.x']
     steps:
       - uses: actions/checkout@v4
 
@@ -47,6 +49,19 @@ jobs:
           git config --global init.defaultBranch main
 
       - run: npm ci
+
+      # Guards the "engines" floor: loading the ESM-only prompt libraries with
+      # require() must work and print nothing (no ExperimentalWarning).
+      - name: Load ESM-only dependencies with require()
+        run: |
+          status=0
+          out="$(node -e "require('@clack/prompts'); require('@inquirer/prompts')" 2>&1)" || status=$?
+          if [ "$status" -ne 0 ] || [ -n "$out" ]; then
+            printf '%s\n' "$out"
+            echo "::error::require() of the ESM-only dependencies failed or printed a warning on Node $(node --version)."
+            exit 1
+          fi
+
       - run: npm test
       - run: npm run validate
 

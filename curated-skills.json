@@ -43,18 +43,6 @@
     "name": "LaTeX Academic Paper Writer",
     "description": "Curated scientific paper drafting tool specialized in LaTeX syntax, formal academic prose, and structured abstract design."
   },
-  "claude-scientific-skills--skills--literature-review": {
-    "name": "Systematic Literature Reviewer",
-    "description": "Comprehensive academic research aggregator, synthesis engine, and bibliography organizer using formal citation formats."
-  },
-  "claude-scientific-skills--skills--research-lookup": {
-    "name": "Semantic Research Lookup",
-    "description": "Semantic paper fetcher across PubMed, arXiv, and Google Scholar to source relevant journals and empirical findings."
-  },
-  "claude-scientific-skills--skills--scientific-visualization": {
-    "name": "Scientific Figure Designer",
-    "description": "Advanced data rendering, multi-panel academic figure plotting, and coordinate system styling for publication-grade charts."
-  },
   "claude-scientific-skills--skills--biopython": {
     "name": "Biopython Genomic Analyzer",
     "description": "Computational biology toolkit for genomic sequence alignment, DNA transcription, and high-performance molecular simulations."
@@ -87,76 +75,12 @@
     "name": "HuggingFace Transformers Expert",
     "description": "Natural Language Processing and LLM loader, tokenizer configuration, and transfer learning fine-tuning guide."
   },
-  "claude-scientific-skills--skills--astropy": {
-    "name": "Astropy Space Data Analyst",
-    "description": "Astronomical calculations, coordinate frame conversions, FITS file loading, and cosmological model evaluations."
-  },
-  "claude-scientific-skills--skills--matlab": {
-    "name": "MATLAB Scientific Calculator",
-    "description": "High-level matrix computation, signal processing filters, SIMULINK mapping, and legacy script optimization."
-  },
   "claude-scientific-skills--skills--polars": {
     "name": "Polars Fast Dataframes Engine",
     "description": "Rust-backed, ultra-fast dataframe queries, lazy evaluation optimization, and large-scale tabular analysis."
   },
-  "claude-skills-alireza--engineering-team--skills--aws-solution-architect": {
-    "name": "AWS Solutions Architect Pro",
-    "description": "Enterprise AWS cloud infrastructure blueprints, secure VPC topologies, serverless IAM permissions, and cost optimization."
-  },
-  "claude-skills-alireza--engineering-team--skills--azure-cloud-architect": {
-    "name": "Azure Cloud Infrastructure Architect",
-    "description": "Enterprise Azure cloud solutions design, active directory sync, secure networking, and AKS cluster patterns."
-  },
-  "claude-skills-alireza--engineering--skills--ci-cd-pipeline-builder": {
-    "name": "CI/CD GitOps Pipeline Builder",
-    "description": "Optimal GitHub Actions, GitLab CI/CD, and CircleCI declarative YAML automation pipelines with advanced caching."
-  },
-  "claude-skills-alireza--engineering--skills--api-test-suite-builder": {
-    "name": "REST API Test Suite Builder",
-    "description": "Scaffolding and automation for testing API endpoints using Supertest, Jest, and Mocha with comprehensive assertions."
-  },
-  "claude-skills-alireza--engineering--skills--api-design-reviewer": {
-    "name": "OpenAPI Design Compliance Reviewer",
-    "description": "Comprehensive REST API schema audits, OpenAPI 3.0 specification consistency, and security header evaluations."
-  },
   "claude-skills-alireza--engineering-team--skills--ai-security": {
     "name": "AI & LLM Hardening Expert",
     "description": "Prompt injection prevention, OWASP LLM Top 10 vulnerabilities mitigation, and semantic safety input filters."
-  },
-  "claude-skills-alireza--engineering-team--a11y-audit--skills--a11y-audit": {
-    "name": "WCAG 2.2 Accessibility Auditor",
-    "description": "Automated and manual accessibility inspection, screen reader optimization, and semantic ARIA tag injection."
-  },
-  "claude-skills-alireza--engineering--skills--browser-automation": {
-    "name": "Playwright Browser Automation Pro",
-    "description": "Resilient web scraping, headless end-to-end user flows, and automated shadow DOM element interaction."
-  },
-  "claude-skills-alireza--product-team--agile-product-owner--skills--agile-product-owner": {
-    "name": "Agile Product Backlog Owner",
-    "description": "High-impact Product Requirement Documents (PRD), epic user story mapping, and structured feature prioritization."
-  },
-  "claude-skills-alireza--engineering--skills--codebase-onboarding": {
-    "name": "Architectural Codebase Tour Guide",
-    "description": "Scans modern applications and automatically compiles high-level developer guides, code tours, and interactive maps."
-  },
-  "antigravity-awesome-skills--skills--devcontainer-setup": {
-    "name": "VSCode Dev Container Architect",
-    "description": "Scaffolding custom development environments using devcontainer.json, Dockerfile layers, and VSCode extensions automation."
-  },
-  "antigravity-awesome-skills--skills--docker-expert": {
-    "name": "Docker Container Optimizer",
-    "description": "Dockerfile image optimization, multi-stage compilation builds, strict minimal root-user security, and volume mappings."
-  },
-  "antigravity-awesome-skills--skills--git-hooks-automation": {
-    "name": "Pre-Commit Quality Automator",
-    "description": "Husky, lint-staged, and Git hook pipeline design to prevent bad code, missing tests, or secrets from committing."
-  },
-  "antigravity-awesome-skills--skills--github-actions-templates": {
-    "name": "GitHub Workflows Automator",
-    "description": "Reusable GitHub Actions YAML blueprints for CI test runners, semantic versioning, release triggers, and chat alerts."
-  },
-  "antigravity-awesome-skills--skills--gitops-workflow": {
-    "name": "GitOps Declarative Orchestrator",
-    "description": "Automated Kubernetes cluster state reconciliation via GitOps patterns using ArgoCD, Flux, and custom Helm charts."
   }
 }
