@@ -144,7 +144,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and its runtime copy but never a folder that exists only in a runtime
   directory. `uninstall` also rejects ids that contain path separators.
 - Skills installed with project scope from the home directory in 3.3.1 left a
-  copy in `~/.agents/skills/<id>`; `uninstall` now removes it too.
+  copy in `~/.agents/skills/<id>`; `uninstall` from the home directory now
+  removes it too when its SKILL.md matches the installed copy.
 - 82 category assignments pointed at skills that had moved or been removed
   upstream, so rebuilding the registry silently dropped them. They are
   re-pointed to the new locations (or removed when the skill is gone); the

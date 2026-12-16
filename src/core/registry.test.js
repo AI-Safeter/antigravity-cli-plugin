@@ -10,7 +10,9 @@ process.env.AG_PLUGIN_HOME = tmpHome;
 for (const mod of ['./paths', './registry']) delete require.cache[require.resolve(mod)];
 const paths = require('./paths');
 const { getRegistry, extractPlugins, loadCategoriesMeta } = require('./registry');
+const sourcesModule = require('./sources');
 
+const PKG_VERSION = JSON.parse(fs.readFileSync(paths.PACKAGE_JSON_PATH, 'utf8')).version;
 const SCHEMA = 7;
 const USER_PLUGINS = [{ id: 'user-a', name: 'User A' }];
 const REBUILT_PLUGINS = [{ id: 'rebuilt', name: 'Rebuilt' }];
@@ -48,8 +50,8 @@ describe('getRegistry', () => {
 
   afterAll(() => fs.rmSync(tmpHome, { recursive: true, force: true }));
 
-  it('uses the user registry when its schemaVersion matches', async () => {
-    writeUserRegistry({ schemaVersion: SCHEMA, plugins: USER_PLUGINS });
+  it('uses the user registry when its schemaVersion and packageVersion match', async () => {
+    writeUserRegistry({ schemaVersion: SCHEMA, packageVersion: PKG_VERSION, plugins: USER_PLUGINS });
     const deps = fakeUpdateRegistry();
     expect(await getRegistry({ log: null, deps })).toEqual(USER_PLUGINS);
     expect(deps.calls).toEqual([]);
@@ -151,8 +153,93 @@ describe('getRegistry', () => {
 
   it('defaults to scripts/update-registry when no deps are injected', async () => {
     const { REGISTRY_SCHEMA_VERSION } = require('../../scripts/update-registry');
-    writeUserRegistry({ schemaVersion: REGISTRY_SCHEMA_VERSION, plugins: USER_PLUGINS });
+    writeUserRegistry({ schemaVersion: REGISTRY_SCHEMA_VERSION, packageVersion: PKG_VERSION, plugins: USER_PLUGINS });
     expect(await getRegistry({ log: null })).toEqual(USER_PLUGINS);
+  });
+});
+
+describe('getRegistry: user registry written by another release', () => {
+  const SHIPPED = JSON.parse(fs.readFileSync(paths.SHIPPED_REGISTRY_PATH, 'utf8')).plugins;
+  const SHIPPED_SOURCES = JSON.parse(fs.readFileSync(paths.SHIPPED_SOURCES_PATH, 'utf8'));
+  const CUSTOM = [
+    { id: 'my-src--skills--mine', name: 'Mine', source: 'my-src', relativeSkillDir: 'skills/mine', category: 'custom' },
+    { id: 'my-src--skills--other', name: 'Other', source: 'my-src', relativeSkillDir: 'skills/other', category: 'custom' }
+  ];
+  // What 3.3.1 left behind: stale ids of builtin sources, plus custom entries.
+  const OLD_PLUGINS = [
+    { id: 'claude-skills-official--old-path--pdf', name: 'pdf', source: 'claude-skills-official', relativeSkillDir: 'old-path/pdf' },
+    { id: 'retired-local-skill', name: 'Retired', source: 'local' },
+    { id: 'no-source-entry', name: 'No source' },
+    ...CUSTOM
+  ];
+  const readUserRegistry = () => JSON.parse(fs.readFileSync(paths.USER_REGISTRY_PATH, 'utf8'));
+  const writeUserSources = (list) => {
+    fs.mkdirSync(path.dirname(paths.USER_SOURCES_PATH), { recursive: true });
+    fs.writeFileSync(paths.USER_SOURCES_PATH, JSON.stringify(list));
+  };
+
+  beforeEach(() => {
+    for (const file of [paths.USER_REGISTRY_PATH, paths.USER_SOURCES_PATH, sourcesModule.STATE_PATH]) {
+      fs.rmSync(file, { force: true });
+    }
+  });
+
+  it('merges a 3.3.1 registry (no packageVersion) with the shipped catalog, offline, once', async () => {
+    writeUserRegistry({ schemaVersion: SCHEMA, plugins: OLD_PLUGINS });
+    const disabled = new Set(['superpowers', 'antigravity-awesome-skills']);
+    writeUserSources([
+      ...SHIPPED_SOURCES.map(s => ({ ...s, enabled: !disabled.has(s.id) })),
+      { id: 'my-src', name: 'Mine', url: 'https://example.com/mine.git', enabled: true }
+    ]);
+    const deps = fakeUpdateRegistry();
+    const plugins = await getRegistry({ log: null, deps });
+
+    const expected = [...SHIPPED.filter(p => p.source !== 'superpowers'), ...CUSTOM];
+    expect(plugins).toEqual(expected);
+    expect(plugins.some(p => p.source === 'superpowers')).toBe(false);
+    expect(deps.calls).toEqual([]); // no sync, no rebuild
+    expect(readUserRegistry()).toEqual({ schemaVersion: SCHEMA, packageVersion: PKG_VERSION, plugins: expected });
+
+    // Stamped with this version: used as is from now on.
+    const before = fs.statSync(paths.USER_REGISTRY_PATH).ino;
+    expect(await getRegistry({ log: null, deps })).toEqual(expected);
+    expect(fs.statSync(paths.USER_REGISTRY_PATH).ino).toBe(before);
+  });
+
+  it('also merges a registry stamped with another version', async () => {
+    writeUserRegistry({ schemaVersion: SCHEMA, packageVersion: '3.3.1', plugins: CUSTOM });
+    const plugins = await getRegistry({ log: null, deps: fakeUpdateRegistry() });
+    const enabled = new Set(SHIPPED_SOURCES.filter(s => s.enabled).map(s => s.id));
+    expect(plugins).toEqual([...SHIPPED.filter(p => enabled.has(p.source)), ...CUSTOM]);
+    expect(readUserRegistry().packageVersion).toBe(PKG_VERSION);
+  });
+
+  it('writes nothing but the user registry, and stays silent with log: null', async () => {
+    writeUserRegistry({ schemaVersion: SCHEMA, plugins: OLD_PLUGINS });
+    const spies = ['log', 'warn', 'error', 'info'].map(m => vi.spyOn(console, m).mockImplementation(() => {}));
+    try {
+      const plugins = await getRegistry({ log: null, deps: fakeUpdateRegistry() });
+      expect(plugins.length).toBe(SHIPPED.length + CUSTOM.length);
+      for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spies.forEach(spy => spy.mockRestore());
+    }
+    expect(fs.existsSync(paths.USER_SOURCES_PATH)).toBe(false);
+    expect(fs.existsSync(sourcesModule.STATE_PATH)).toBe(false);
+    expect(fs.readdirSync(paths.AG_HOME).filter(n => n.includes('.tmp-'))).toEqual([]);
+  });
+
+  it('returns the merged list even when the user registry cannot be written', async () => {
+    writeUserRegistry({ schemaVersion: SCHEMA, plugins: CUSTOM });
+    vi.spyOn(sourcesModule, 'writeJsonAtomic').mockRejectedValue(Object.assign(new Error('EROFS'), { code: 'EROFS' }));
+    try {
+      const plugins = await getRegistry({ log: null, deps: fakeUpdateRegistry() });
+      expect(plugins.slice(-2)).toEqual(CUSTOM);
+      expect(plugins.length).toBeGreaterThan(CUSTOM.length);
+    } finally {
+      vi.restoreAllMocks();
+    }
+    expect(readUserRegistry().packageVersion).toBeUndefined();
   });
 });
 

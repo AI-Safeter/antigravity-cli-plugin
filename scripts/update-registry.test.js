@@ -17,9 +17,12 @@ const sourcesModule = require('../src/core/sources');
 const {
   generateRegistry,
   REGISTRY_SCHEMA_VERSION,
+  CUSTOM_CATEGORY,
   mergeBuiltinFlags,
   syncMissingRemoteCaches
 } = require('./update-registry');
+
+const PKG_VERSION = JSON.parse(fs.readFileSync(paths.PACKAGE_JSON_PATH, 'utf8')).version;
 
 afterAll(() => fs.rmSync(TMP, { recursive: true, force: true }));
 afterEach(() => vi.restoreAllMocks());
@@ -87,12 +90,13 @@ describe('generateRegistry', () => {
   const curatedPath = path.join(FX, 'curated.json');
   const outDir = path.join(TMP, 'out');
 
+  // Builtin (curated) sources: categories.json decides what is kept.
   const SOURCES = [
     { id: 'local', name: 'Local', url: 'local', enabled: true, builtin: true },
-    { id: 'mdc-src', name: 'Rules', url: 'https://example.com/rules', enabled: true, format: 'mdc' },
-    { id: 'folder-src', name: 'Folders', url: 'https://example.com/folders', enabled: true },
-    { id: 'off-src', name: 'Off', url: 'https://example.com/off', enabled: false },
-    { id: 'absent-src', name: 'No cache yet', url: 'https://example.com/absent', enabled: true }
+    { id: 'mdc-src', name: 'Rules', url: 'https://example.com/rules', enabled: true, builtin: true, format: 'mdc' },
+    { id: 'folder-src', name: 'Folders', url: 'https://example.com/folders', enabled: true, builtin: true },
+    { id: 'off-src', name: 'Off', url: 'https://example.com/off', enabled: false, builtin: true },
+    { id: 'absent-src', name: 'No cache yet', url: 'https://example.com/absent', enabled: true, builtin: true }
   ];
 
   const ASSIGNMENTS = {
@@ -186,6 +190,8 @@ describe('generateRegistry', () => {
     ]);
     const onDisk = JSON.parse(fs.readFileSync(path.join(outDir, 'registry.json'), 'utf8'));
     expect(onDisk).toEqual(registry);
+    expect(Object.keys(onDisk)).toEqual(['schemaVersion', 'packageVersion', 'plugins']);
+    expect(onDisk.packageVersion).toBe(PKG_VERSION);
   });
 
   it('builds entries from frontmatter with fallbacks', async () => {
@@ -355,7 +361,7 @@ describe('generateRegistry', () => {
     });
     const messages = [];
     const { plugins } = await generateRegistry({
-      sources: [{ id: 'My.Source_1', url: 'https://example.com/m', enabled: true }],
+      sources: [{ id: 'My.Source_1', url: 'https://example.com/m', enabled: true, builtin: true }],
       cacheRoot: root,
       categoriesPath: path.join(FX, 'missing-categories.json'),
       curatedPath: path.join(FX, 'curated-lenient.json'),
@@ -368,7 +374,7 @@ describe('generateRegistry', () => {
 
     fs.writeFileSync(path.join(FX, 'curated-lenient.json'), JSON.stringify({ 'My.Source_1--skills--k': { name: 'K' } }));
     const again = await generateRegistry({
-      sources: [{ id: 'My.Source_1', url: 'https://example.com/m', enabled: true }],
+      sources: [{ id: 'My.Source_1', url: 'https://example.com/m', enabled: true, builtin: true }],
       cacheRoot: root,
       categoriesPath: path.join(FX, 'missing-categories.json'),
       curatedPath: path.join(FX, 'curated-lenient.json'),
@@ -393,6 +399,105 @@ describe('generateRegistry', () => {
     expect(plugins.map(p => p.id)).toEqual(['local-a', 'local-b', 'local-broken']);
     expect(messages.some(m => /Invalid source id/.test(m))).toBe(true);
     expect(messages.some(m => /lowercase/.test(m))).toBe(false);
+  });
+
+  describe('custom (user-added) sources', () => {
+    const custom = (extra = {}) => ({ id: 'folder-src', name: 'Mine', url: 'https://example.com/mine', enabled: true, ...extra });
+
+    it('keeps every folder skill, in the custom category unless assigned', async () => {
+      const { plugins } = await generateRegistry(opts({ sources: [custom()] }));
+      expect(plugins.map(p => [p.id, p.category])).toEqual([
+        ['folder-src--elsewhere--real', CUSTOM_CATEGORY],
+        ['folder-src--skills--alpha', 'tools'],
+        ['folder-src--skills--bad-yaml', 'tools'],
+        ['folder-src--skills--nested--group--beta', 'tools'],
+        ['folder-src--skills--no-frontmatter', 'tools'],
+        ['folder-src--skills--not-categorized', CUSTOM_CATEGORY],
+        ['folder-src--skills--zeta', 'tools']
+      ]);
+      expect(CUSTOM_CATEGORY).toBe('custom');
+      // still never through symlinks or hidden folders
+      const ids = plugins.map(p => p.id);
+      expect(ids).not.toContain('folder-src--skills--linked');
+      expect(ids).not.toContain('folder-src--.hidden--secret');
+    });
+
+    it('keeps every .mdc rule of a custom single-file source', async () => {
+      const { plugins } = await generateRegistry(opts({
+        sources: [{ id: 'mdc-src', name: 'My rules', url: 'https://example.com/r', enabled: true, format: 'mdc' }]
+      }));
+      expect(plugins.map(p => [p.id, p.category])).toEqual([
+        ['mdc-src--globbed', 'misc'],
+        ['mdc-src--plain', 'misc'],
+        ['mdc-src--react', 'frontend'],
+        ['mdc-src--uncategorized', CUSTOM_CATEGORY],
+        ['mdc-src--vercel-deployment', 'devops']
+      ]);
+      expect(plugins.map(p => p.id)).not.toContain('mdc-src--evil');
+    });
+
+    it('indexes custom sources without any categories.json and in legacy mode', async () => {
+      const { plugins } = await generateRegistry(opts({
+        sources: [custom()],
+        categoriesPath: path.join(FX, 'missing-categories.json')
+      }));
+      expect(plugins).toHaveLength(7);
+      expect(new Set(plugins.map(p => p.category))).toEqual(new Set([CUSTOM_CATEGORY]));
+    });
+
+    it('treats ids of shipped builtin sources as builtin even without the flag', async () => {
+      const root = path.join(TMP, 'shipped-id-cache');
+      writeFiles(path.join(root, 'superpowers'), {
+        '.git/HEAD': 'ref: refs/heads/main\n',
+        'skills/unassigned/SKILL.md': '---\nname: u\n---\n'
+      });
+      const { plugins } = await generateRegistry(opts({
+        sources: [{ id: 'superpowers', url: 'https://github.com/obra/superpowers', enabled: true }],
+        cacheRoot: root
+      }));
+      expect(plugins).toEqual([]);
+    });
+  });
+
+  it('stamps user registries with the package version', async () => {
+    const pkgPath = path.join(FX, 'package.json');
+    fs.writeFileSync(pkgPath, JSON.stringify({ version: '9.9.9', repository: { url: 'git+https://example.com/x.git' } }));
+    const registry = await generateRegistry(opts({ packageJsonPath: pkgPath, registryPath: path.join(outDir, 'ver.json') }));
+    expect(registry.packageVersion).toBe('9.9.9');
+    expect(registry.plugins.find(p => p.id === 'local-a').repository).toBe('https://example.com/x');
+    fs.writeFileSync(pkgPath, '{}');
+    const unversioned = await generateRegistry(opts({ packageJsonPath: pkgPath, registryPath: path.join(outDir, 'ver.json') }));
+    expect(unversioned).not.toHaveProperty('packageVersion');
+  });
+
+  it('builds the shipped registry from the shipped sources only, without packageVersion', async () => {
+    // A maintainer's own sources.json with a custom source that has a cache.
+    const root = path.join(TMP, 'shipped-build-cache');
+    writeFiles(path.join(root, 'my-own'), { '.git/HEAD': 'x', 'skills/s/SKILL.md': '---\nname: s\n---\n' });
+    writeFiles(path.join(root, 'superpowers'), { '.git/HEAD': 'x', 'skills/unassigned/SKILL.md': '---\nname: u\n---\n' });
+    fs.mkdirSync(path.dirname(paths.USER_SOURCES_PATH), { recursive: true });
+    fs.writeFileSync(paths.USER_SOURCES_PATH, JSON.stringify([
+      { id: 'local', url: 'local', enabled: true, builtin: true },
+      { id: 'my-own', url: 'https://example.com/own', enabled: true }
+    ]));
+    const loadSpy = vi.spyOn(sourcesModule, 'loadSources');
+    let written;
+    vi.spyOn(sourcesModule, 'writeJsonAtomic').mockImplementation(async (file, value) => { written = { file, value }; });
+    const before = fs.readFileSync(paths.SHIPPED_REGISTRY_PATH);
+    try {
+      await generateRegistry({ registryPath: paths.SHIPPED_REGISTRY_PATH, cacheRoot: root, allowEmptyCache: true, log: null });
+    } finally {
+      fs.rmSync(paths.USER_SOURCES_PATH, { force: true });
+      if (!before.equals(fs.readFileSync(paths.SHIPPED_REGISTRY_PATH))) {
+        fs.writeFileSync(paths.SHIPPED_REGISTRY_PATH, before);
+        throw new Error('shipped registry.json was modified by the test');
+      }
+    }
+    expect(loadSpy).not.toHaveBeenCalled();
+    expect(written.file).toBe(paths.SHIPPED_REGISTRY_PATH);
+    expect(Object.keys(written.value)).toEqual(['schemaVersion', 'plugins']);
+    expect(written.value.plugins.length).toBeGreaterThan(0);
+    expect(written.value.plugins.every(p => p.source === 'local')).toBe(true);
   });
 
   it('refuses to overwrite the shipped registry when caches are missing', async () => {

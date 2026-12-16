@@ -489,6 +489,42 @@ describe('syncSources: cache swaps and updates', () => {
     fs.rmSync(unrelated, { recursive: true });
   });
 
+  it('puts a set-aside cache back when a crash left the cache missing', async () => {
+    const up = makeUpstream({ 'o.md': 'offline copy' });
+    const src = { id: 'sync-restore', name: 'Re', url: up.url, enabled: true };
+    await syncSources([src]);
+    const cacheDir = paths.getCacheDir('sync-restore');
+    // Crash between the two renames of a swap: cache moved aside, new clone
+    // not renamed in. Two such leftovers: the newest one wins.
+    const older = `${cacheDir}.old-2147483645-aaaa`;
+    const newer = `${cacheDir}.old-2147483646-bbbb`;
+    fs.cpSync(cacheDir, older, { recursive: true });
+    fs.writeFileSync(path.join(older, 'o.md'), 'older copy');
+    fs.renameSync(cacheDir, newer);
+    const past = new Date(Date.now() - 60000);
+    fs.utimesSync(older, past, past);
+    fs.mkdirSync(`${cacheDir}.tmp-2147483646-cccc`);
+
+    const { calls, result } = await countGit(() => syncSources([src], { update: false }));
+    expect(result).toEqual({ synced: ['sync-restore'], failed: [] });
+    expect(calls).toEqual([]); // restored, not re-cloned
+    expect(readCached('sync-restore', 'o.md')).toBe('offline copy');
+    expect(tempLeftovers().filter(n => n.startsWith('sync-restore.'))).toEqual([]);
+  });
+
+  it('restores a set-aside cache even when offline', async () => {
+    const up = makeUpstream({ 'k.md': 'kept offline' });
+    const src = { id: 'sync-restore-offline', name: 'RO', url: up.url, enabled: true };
+    await syncSources([src]);
+    const cacheDir = paths.getCacheDir('sync-restore-offline');
+    fs.renameSync(cacheDir, `${cacheDir}.old-2147483646-dead`);
+    fs.renameSync(up.bare, `${up.bare}.moved`); // upstream unreachable
+    const result = await syncSources([src]);
+    expect(readCached('sync-restore-offline', 'k.md')).toBe('kept offline');
+    expect(result.failed[0].error).toMatch(/git fetch exited with code/);
+    expect(await isCachePopulated(cacheDir)).toBe(true);
+  });
+
   it('does not re-clone after a fetch timeout', async () => {
     const up = makeUpstream();
     const src = { id: 'sync-timeout', name: 'T', url: up.url, enabled: true };
@@ -505,6 +541,29 @@ describe('syncSources: cache swaps and updates', () => {
     const result = await syncSources([src], { timeoutMs: 5 });
     expect(calls).toEqual(['config', 'fetch']);
     expect(result.failed[0].error).toMatch(/^git fetch timed out after 5ms \(set AG_PLUGIN_GIT_TIMEOUT_MS/);
+  });
+
+  it.each([
+    'error: RPC failed; curl 28 Operation too slow. Less than 1000 bytes/sec transferred the last 60 seconds\nfatal: expected flush after ref listing',
+    "fatal: unable to access 'https://example.com/x.git/': Operation too slow. Less than 1000 bytes/sec transferred the last 60 seconds",
+    'error: RPC failed; curl 28 Operation timed out after 300000 milliseconds with 0 bytes received'
+  ])('treats a stalled fetch like a timeout: no re-clone (%#)', async (stderr) => {
+    const up = makeUpstream();
+    const id = `sync-stall-${Math.random().toString(16).slice(2, 8)}`;
+    const src = { id, name: 'Stall', url: up.url, enabled: true };
+    await syncSources([src]);
+    const real = gitModule.runGitAsync;
+    const calls = [];
+    vi.spyOn(gitModule, 'runGitAsync').mockImplementation((args, opts) => {
+      calls.push(args[0]);
+      if (args[0] === 'fetch') return Promise.reject(new Error(`git fetch exited with code 128: ${stderr}`));
+      return real(args, opts);
+    });
+    const result = await syncSources([src]);
+    expect(calls).toEqual(['config', 'fetch']);
+    expect(result.failed[0].error).toContain(stderr.split('\n')[0]);
+    expect(result.failed[0].error).toMatch(/the transfer stalled/);
+    expect(await isCachePopulated(paths.getCacheDir(id))).toBe(true);
   });
 
   it('never runs git in an enclosing repository when a cache is corrupt', async () => {
@@ -567,6 +626,34 @@ describe('network timeout', () => {
     expect(networkTimeoutMs({ AG_PLUGIN_GIT_TIMEOUT_MS: '0' })).toBe(0);
     expect(networkTimeoutMs({ AG_PLUGIN_GIT_TIMEOUT_MS: 'soon' })).toBe(GIT_NETWORK_TIMEOUT_MS);
     expect(networkTimeoutMs({ AG_PLUGIN_GIT_TIMEOUT_MS: '-1' })).toBe(GIT_NETWORK_TIMEOUT_MS);
+    expect(networkTimeoutMs({ AG_PLUGIN_GIT_TIMEOUT_MS: '10m' })).toBe(GIT_NETWORK_TIMEOUT_MS);
+  });
+
+  it('treats values setTimeout cannot represent as "no limit"', () => {
+    expect(networkTimeoutMs({ AG_PLUGIN_GIT_TIMEOUT_MS: String(2 ** 31 - 1) })).toBe(2 ** 31 - 1);
+    for (const raw of [String(2 ** 31), '3000000000', '1e12', 'Infinity']) {
+      expect(networkTimeoutMs({ AG_PLUGIN_GIT_TIMEOUT_MS: raw })).toBe(0);
+    }
+  });
+
+  it('clones normally with a huge AG_PLUGIN_GIT_TIMEOUT_MS, without a TimeoutOverflowWarning', async () => {
+    const up = makeUpstream({ 'h.md': 'huge' });
+    const warnings = [];
+    const onWarning = w => warnings.push(w.name);
+    process.on('warning', onWarning);
+    const saved = process.env.AG_PLUGIN_GIT_TIMEOUT_MS;
+    process.env.AG_PLUGIN_GIT_TIMEOUT_MS = '99999999999';
+    try {
+      const result = await syncSources([{ id: 'timeout-huge', name: 'H', url: up.url, enabled: true }]);
+      expect(result).toEqual({ synced: ['timeout-huge'], failed: [] });
+      await new Promise(r => setTimeout(r, 20));
+    } finally {
+      process.off('warning', onWarning);
+      if (saved === undefined) delete process.env.AG_PLUGIN_GIT_TIMEOUT_MS;
+      else process.env.AG_PLUGIN_GIT_TIMEOUT_MS = saved;
+    }
+    expect(readCached('timeout-huge', 'h.md')).toBe('huge');
+    expect(warnings).not.toContain('TimeoutOverflowWarning');
   });
 
   it('passes the cap (0 = none) to git', async () => {
@@ -640,6 +727,38 @@ describe('sources.json migrations', () => {
     await saveSources(list.map(s => (s.id === awesome.id ? { ...s, enabled: true } : s)));
     expect(state().migrations).toEqual(['3.4.0-disable-antigravity-awesome-skills']);
     expect((await loadSources()).find(s => s.id === awesome.id).enabled).toBe(true);
+  });
+
+  it('records the migration when saveSources replaces a corrupt user file', async () => {
+    fs.mkdirSync(path.dirname(paths.USER_SOURCES_PATH), { recursive: true });
+    fs.writeFileSync(paths.USER_SOURCES_PATH, '{ corrupt');
+    const list = await loadSources();
+    expect(list.find(s => s.id === awesome.id).enabled).toBe(false);
+    // read-only load of a corrupt file: nothing written
+    expect(fs.readFileSync(paths.USER_SOURCES_PATH, 'utf8')).toBe('{ corrupt');
+    expect(fs.existsSync(STATE_PATH)).toBe(false);
+
+    await saveSources(list.map(s => (s.id === awesome.id ? { ...s, enabled: true } : s)));
+    expect(state().migrations).toEqual(['3.4.0-disable-antigravity-awesome-skills']);
+    expect((await loadSources()).find(s => s.id === awesome.id).enabled).toBe(true);
+    expect(readUser().find(s => s.id === awesome.id).enabled).toBe(true);
+  });
+
+  it('records the migration when saveSources rewrites a file from another machine', async () => {
+    // A dotfiles-shared sources.json (already migrated elsewhere), no state.json here.
+    const mine = { id: 'mine', name: 'Mine', url: 'https://example.com/m.git', enabled: true };
+    writeUser([{ ...awesome, enabled: false }, mine]);
+    await saveSources([awesome, mine]); // the user enables it on this machine
+    expect(state().migrations).toEqual(['3.4.0-disable-antigravity-awesome-skills']);
+    expect((await loadSources()).find(s => s.id === awesome.id).enabled).toBe(true);
+  });
+
+  it('records each migration once', async () => {
+    writeUser([awesome]);
+    await loadSources();
+    await saveSources(readUser());
+    await loadSources();
+    expect(state().migrations).toEqual(['3.4.0-disable-antigravity-awesome-skills']);
   });
 
   it('does not rewrite a user file that needs no change', async () => {

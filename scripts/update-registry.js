@@ -1,23 +1,24 @@
 const fs = require('fs-extra');
 const path = require('path');
-const yaml = require('js-yaml');
 const {
   CACHE_SOURCES_DIR,
   SOURCE_ID_RE,
   getCacheDir,
   SHIPPED_REGISTRY_PATH,
+  SHIPPED_SOURCES_PATH,
   CATEGORIES_PATH,
   CURATED_PATH,
   LOCAL_PLUGINS_SRC_DIR,
   PACKAGE_JSON_PATH
 } = require('../src/core/paths');
+// loadSources and writeJsonAtomic are called through the module object (not
+// destructured) so tests can spy on them.
+const sourcesStore = require('../src/core/sources');
 const {
-  loadSources,
   mergeBuiltinFlags,
   isCachePopulated,
-  syncSources,
-  writeJsonAtomic
-} = require('../src/core/sources');
+  syncSources
+} = sourcesStore;
 const { parseFrontmatter, stringField } = require('../src/core/frontmatter');
 const { stripControlChars } = require('../src/core/git');
 
@@ -34,6 +35,10 @@ const INCLUDE_ALL_SOURCES = new Set([
   'claude-scientific-skills',
   'claude-plugins-official'
 ]);
+
+// Category of skills from custom (user-added) sources that categories.json
+// does not assign.
+const CUSTOM_CATEGORY = 'custom';
 
 // awesome-cursorrules filename suffixes stripped to derive the skill id.
 // Changing these changes published ids (categories.json, installed plugins).
@@ -191,13 +196,21 @@ async function collectLocalPlugins({ localPluginsDir, assignments, hasCategoryFi
   return plugins;
 }
 
-async function collectMdcSkills(source, cacheDir, { assignments, hasCategoryFilter, log }) {
+// Builtin sources are curated: categories.json decides which of their skills
+// are kept. A custom source (added by the user) has no assignments at all,
+// so every skill it contains is kept, in the 'custom' category unless
+// categories.json says otherwise.
+function categoryOf(skillId, { assignments, custom }) {
+  return assignments[skillId] || (custom ? CUSTOM_CATEGORY : 'uncategorized');
+}
+
+async function collectMdcSkills(source, cacheDir, { assignments, hasCategoryFilter, custom, log }) {
   const candidates = [];
   for (const mdcFile of await findCursorRuleMdcs(cacheDir)) {
     const rawStem = path.basename(mdcFile, '.mdc');
     const stem = mdcStem(rawStem);
     const skillId = `${source.id}--${stem}`.toLowerCase();
-    if (hasCategoryFilter && !assignments[skillId]) continue;
+    if (!custom && hasCategoryFilter && !assignments[skillId]) continue;
 
     let content;
     try {
@@ -214,7 +227,7 @@ async function collectMdcSkills(source, cacheDir, { assignments, hasCategoryFilt
       type: 'skill',
       source: source.id,
       relativeSkillFile: toPosix(path.relative(cacheDir, mdcFile)),
-      category: assignments[skillId] || 'uncategorized'
+      category: categoryOf(skillId, { assignments, custom })
     };
     const { data } = parseFrontmatter(content);
     const description = data && stringField(data.description);
@@ -242,14 +255,16 @@ async function collectMdcSkills(source, cacheDir, { assignments, hasCategoryFilt
   return winners;
 }
 
-async function collectFolderSkills(source, cacheDir, { assignments, hasCategoryFilter, curated }) {
+async function collectFolderSkills(source, cacheDir, { assignments, hasCategoryFilter, curated, custom }) {
   const plugins = [];
   for (const skillFile of await findSkills(cacheDir)) {
     const relativeSkillDir = toPosix(path.relative(cacheDir, path.dirname(skillFile)));
     const skillId = `${source.id}--${relativeSkillDir.replace(/\//g, '--').toLowerCase()}`;
 
     const isCurated = Object.prototype.hasOwnProperty.call(curated, skillId) && !!curated[skillId];
-    if (hasCategoryFilter) {
+    if (custom) {
+      // every skill of a custom source is kept
+    } else if (hasCategoryFilter) {
       if (!assignments[skillId]) continue;
     } else if (!INCLUDE_ALL_SOURCES.has(source.id) && !isCurated) {
       continue;
@@ -270,7 +285,7 @@ async function collectFolderSkills(source, cacheDir, { assignments, hasCategoryF
       type: 'skill',
       source: source.id,
       relativeSkillDir,
-      category: assignments[skillId] || 'uncategorized'
+      category: categoryOf(skillId, { assignments, custom })
     };
 
     if (isCurated) {
@@ -338,35 +353,65 @@ async function syncMissingRemoteCaches(sources, { onProgress, log } = {}) {
   return result;
 }
 
-async function readPackageRepository(packageJsonPath) {
+// { repository, version } of package.json (repository falls back to the
+// upstream URL, version to null).
+async function readPackageInfo(packageJsonPath) {
+  let pkg = null;
   try {
-    const pkg = await fs.readJson(packageJsonPath);
-    if (pkg && pkg.repository && typeof pkg.repository.url === 'string') {
-      return pkg.repository.url.replace(/^git\+/, '').replace(/\.git$/, '');
-    }
+    pkg = await fs.readJson(packageJsonPath);
   } catch (err) {
     // fall back
   }
-  return DEFAULT_REPOSITORY;
+  const repoUrl = pkg && pkg.repository && pkg.repository.url;
+  return {
+    repository: typeof repoUrl === 'string'
+      ? repoUrl.replace(/^git\+/, '').replace(/\.git$/, '')
+      : DEFAULT_REPOSITORY,
+    version: pkg && typeof pkg.version === 'string' ? pkg.version : null
+  };
+}
+
+// Ids of the builtin sources in the shipped sources.json.
+async function readShippedBuiltinIds(shippedSourcesPath) {
+  try {
+    const list = await fs.readJson(shippedSourcesPath);
+    if (Array.isArray(list)) {
+      return new Set(list.filter(s => s && s.builtin && typeof s.id === 'string').map(s => s.id));
+    }
+  } catch (err) {
+    // none known
+  }
+  return new Set();
+}
+
+// A source the user added: not marked builtin and not a builtin of the
+// shipped sources.json (whose flags a hand-edited user file may lack).
+function isCustomSource(source, shippedBuiltinIds) {
+  return Boolean(source) && source.id !== 'local' && !source.builtin && !shippedBuiltinIds.has(source.id);
 }
 
 // Build registry.json from the enabled sources and write it atomically.
 // Options:
 //   registryPath      output file (default: the shipped registry.json)
-//   sources           explicit source list (default: loadSources())
+//   sources           explicit source list (default: the shipped sources.json
+//                     for the shipped registry, else loadSources())
 //   sourcesPath       read the source list from this JSON file instead
 //   autoSync          clone missing remote caches first
 //   allowEmptyCache   skip the shipped-registry guard against missing caches
 //   log               string logger, default console.log; null = silent
-//   cacheRoot, categoriesPath, curatedPath, localPluginsDir, packageJsonPath:
-//                     path overrides (tests)
-// Returns { schemaVersion, plugins }.
+//   cacheRoot, categoriesPath, curatedPath, localPluginsDir, packageJsonPath,
+//   shippedSourcesPath: path overrides (tests)
+// Returns { schemaVersion, packageVersion?, plugins }. Registries other than
+// the shipped one carry the packageVersion that wrote them (see
+// core/registry.js); the shipped one does not, so its bytes only change
+// with its content.
 async function generateRegistry(options = {}) {
   const log = resolveLogger(options.log);
   const registryPath = options.registryPath || SHIPPED_REGISTRY_PATH;
   const isShippedRegistry = path.resolve(registryPath) === path.resolve(SHIPPED_REGISTRY_PATH);
   const cacheRoot = options.cacheRoot ? path.resolve(options.cacheRoot) : CACHE_SOURCES_DIR;
   const localPluginsDir = options.localPluginsDir || LOCAL_PLUGINS_SRC_DIR;
+  const shippedSourcesPath = options.shippedSourcesPath || SHIPPED_SOURCES_PATH;
 
   const cacheDirFor = (id) => {
     if (cacheRoot === CACHE_SOURCES_DIR) return getCacheDir(id);
@@ -376,17 +421,24 @@ async function generateRegistry(options = {}) {
     return path.join(cacheRoot, id);
   };
 
-  const pkgRepo = await readPackageRepository(options.packageJsonPath || PACKAGE_JSON_PATH);
+  const pkg = await readPackageInfo(options.packageJsonPath || PACKAGE_JSON_PATH);
+  const pkgRepo = pkg.repository;
 
   let sources;
   if (options.sources) {
     sources = options.sources;
   } else if (options.sourcesPath) {
     sources = await fs.readJson(options.sourcesPath);
+  } else if (isShippedRegistry) {
+    // The shipped catalog is built from the shipped sources only, never from
+    // the maintainer's own ~/.antigravity/sources.json (custom sources,
+    // local enable/disable choices).
+    sources = await fs.readJson(shippedSourcesPath);
   } else {
-    sources = await loadSources();
+    sources = await sourcesStore.loadSources();
   }
   if (!Array.isArray(sources)) throw new Error('Source list must be an array.');
+  const shippedBuiltinIds = await readShippedBuiltinIds(shippedSourcesPath);
 
   const curated = loadCuratedSkills(options.curatedPath || CURATED_PATH, log);
   const assignments = loadCategoryAssignments(options.categoriesPath || CATEGORIES_PATH, log);
@@ -441,9 +493,10 @@ async function generateRegistry(options = {}) {
         continue;
       }
       if (!(await fs.pathExists(cacheDir))) continue;
+      const sourceCtx = { ...ctx, custom: isCustomSource(source, shippedBuiltinIds) };
       found = source.format === 'mdc'
-        ? await collectMdcSkills(source, cacheDir, ctx)
-        : await collectFolderSkills(source, cacheDir, ctx);
+        ? await collectMdcSkills(source, cacheDir, sourceCtx)
+        : await collectFolderSkills(source, cacheDir, sourceCtx);
     }
 
     // Source order follows the sources list; within a source, sort by id so
@@ -462,13 +515,12 @@ async function generateRegistry(options = {}) {
 
   // generatedAt is intentionally omitted to keep the committed registry.json
   // diff-stable across regenerations. Schema mismatches drive rebuilds, not age.
-  const registry = {
-    schemaVersion: REGISTRY_SCHEMA_VERSION,
-    plugins
-  };
+  const registry = { schemaVersion: REGISTRY_SCHEMA_VERSION };
+  if (!isShippedRegistry && pkg.version) registry.packageVersion = pkg.version;
+  registry.plugins = plugins;
 
   try {
-    await writeJsonAtomic(registryPath, registry);
+    await sourcesStore.writeJsonAtomic(registryPath, registry);
   } catch (err) {
     throw new Error(`Failed to write registry.json: ${err.message}`);
   }
@@ -479,6 +531,7 @@ async function generateRegistry(options = {}) {
 module.exports = {
   generateRegistry,
   REGISTRY_SCHEMA_VERSION,
+  CUSTOM_CATEGORY,
   mergeBuiltinFlags,
   syncMissingRemoteCaches
 };

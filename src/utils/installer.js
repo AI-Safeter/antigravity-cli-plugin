@@ -18,7 +18,8 @@ const {
   updateSourceCache,
   isCachePopulated,
   mapWithConcurrency,
-  renameWithRetry
+  renameWithRetry,
+  restoreNewestAside
 } = require('../core/sources');
 const { stripFrontmatter } = require('../core/skill-content');
 
@@ -142,7 +143,7 @@ async function runWithEscape(promptFn, config) {
 // Names of the temporary siblings installs create next to their targets:
 // `.<id>.ag-staging-<pid>-<rand>` (copy in progress) and `.<id>.ag-old-<pid>-<rand>`
 // (previous install set aside during the swap).
-const TRANSIENT_RE = /^\..+\.ag-(?:staging|old)-(\d+)-[0-9a-f]+$/;
+const TRANSIENT_RE = /^\.(.+)\.ag-(staging|old)-(\d+)-[0-9a-f]+$/;
 
 function transientPath(target, kind) {
   const rand = crypto.randomBytes(4).toString('hex');
@@ -307,19 +308,102 @@ async function assertPlainTree(root, remote) {
   }
 }
 
+// A finished install of one target: a real directory (never a symlink).
+// Installs only ever rename complete staging copies into place.
+async function isCompleteInstall(target) {
+  try {
+    return (await fs.lstat(target)).isDirectory();
+  } catch (err) {
+    return false;
+  }
+}
+
+// Rename `target` to a fresh aside name. Resolves the aside, or null when
+// there is nothing to set aside: absent, or it vanished meanwhile (another
+// process installing the same id set it aside first; if that one renames
+// its copy in again, the rename in below notices).
+async function moveAside(target) {
+  if (!(await pathPresent(target))) return null;
+  const aside = transientPath(target, 'old');
+  try {
+    await renameWithRetry(target, aside);
+    return aside;
+  } catch (err) {
+    if (err.code === 'ENOENT' || !(await pathPresent(target))) return null;
+    throw err;
+  }
+}
+
+// rename() errors meaning "something is at the destination" (EPERM/EACCES:
+// a directory onto an existing one on Windows).
+const DEST_EXISTS_CODES = new Set(['ENOTEMPTY', 'EEXIST', 'EPERM', 'EACCES']);
+const MAX_SWAP_ATTEMPTS = 3;
+
+// After a failed swap, put a set-aside copy back at entry.target (the
+// previous install first, then any copy another process had swapped in).
+// Once the target exists the remaining asides are deleted; if nothing could
+// be put back they stay, for the next sweep to restore.
+async function restoreAsides(entry) {
+  for (const aside of entry.asides) {
+    if (await pathPresent(entry.target)) break;
+    await renameWithRetry(aside, entry.target).catch(() => {});
+  }
+  if (!(await pathPresent(entry.target))) return;
+  await Promise.all(entry.asides.map(dir => fs.remove(dir).catch(() => {})));
+  entry.asides = [];
+}
+
+// Swap entry.staging in at entry.target. Another ag-plugin process may be
+// installing the same id at the same time (there is no lock): the target
+// can vanish between the presence check and the rename aside, or reappear
+// between the rename aside and the rename in. A target that reappeared is
+// set aside once more and the rename retried; if it reappears again, the
+// other process's copy (complete by construction) is kept and counts as
+// success.
+async function swapInTarget(entry) {
+  const previous = await moveAside(entry.target);
+  if (previous) entry.asides.push(previous);
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await renameWithRetry(entry.staging, entry.target);
+      return;
+    } catch (err) {
+      const raced = await pathPresent(entry.target);
+      if (raced && attempt === 1) {
+        try {
+          const theirs = await moveAside(entry.target);
+          if (theirs) entry.asides.push(theirs);
+          continue;
+        } catch (asideErr) {
+          // judge the state as it is
+        }
+      }
+      if (raced && await isCompleteInstall(entry.target)) {
+        entry.superseded = true;
+        return;
+      }
+      // Gone again by now (the other process is mid-swap): retry.
+      if (!raced && DEST_EXISTS_CODES.has(err.code) && attempt < MAX_SWAP_ATTEMPTS) continue;
+      await restoreAsides(entry);
+      throw err;
+    }
+  }
+}
+
 // Install into every target or into none: each target is first written to a
 // staging sibling, then swapped in (previous install renamed aside, staged
 // copy renamed in, aside deleted). Any failure removes only the staging
 // copies and puts previous installs back, so a failed reinstall never
 // uninstalls anything. Targets are swapped in order; callers pass the
-// canonical PLUGIN_DIR marker last.
+// canonical PLUGIN_DIR marker first, so a runtime folder without a marker
+// is never left behind by ag-plugin (see installOne).
 async function installTransactional(targets, populate) {
   const staged = [];
   try {
     for (const target of targets) {
       await fs.ensureDir(path.dirname(target));
       const staging = transientPath(target, 'staging');
-      staged.push({ target, staging, aside: null });
+      staged.push({ target, staging, asides: [], superseded: false });
       await populate(staging);
     }
   } catch (err) {
@@ -330,46 +414,53 @@ async function installTransactional(targets, populate) {
   const swapped = [];
   try {
     for (const entry of staged) {
-      if (await pathPresent(entry.target)) {
-        const aside = transientPath(entry.target, 'old');
-        await renameWithRetry(entry.target, aside);
-        entry.aside = aside;
-      }
-      try {
-        await renameWithRetry(entry.staging, entry.target);
-      } catch (err) {
-        if (entry.aside) await renameWithRetry(entry.aside, entry.target).catch(() => {});
-        entry.aside = null;
-        throw err;
-      }
+      await swapInTarget(entry);
       swapped.push(entry);
     }
   } catch (err) {
     for (const entry of swapped.reverse()) {
-      await fs.remove(entry.target).catch(() => {});
-      if (entry.aside) await renameWithRetry(entry.aside, entry.target).catch(() => {});
+      if (!entry.superseded) await fs.remove(entry.target).catch(() => {});
+      await restoreAsides(entry);
     }
     await Promise.all(staged.map(s => fs.remove(s.staging).catch(() => {})));
     throw err;
   }
-  await Promise.all(staged.map(s => (s.aside ? fs.remove(s.aside).catch(() => {}) : null)));
+  await Promise.all(staged.flatMap(s => (s.superseded ? [...s.asides, s.staging] : s.asides))
+    .map(dir => fs.remove(dir).catch(() => {})));
 }
 
-// Remove staging/aside siblings left behind by installs that died midway.
-async function sweepTransient(dir) {
+// Clean up after installs that died midway (dead pid in the name): staging
+// copies are deleted; a previous install set aside is deleted too, unless
+// its target is missing (crash between the two renames of a swap), in which
+// case it is moved back so the installed plugin is not lost. `restorable(id)`
+// can veto that (a runtime copy whose plugin was uninstalled since).
+async function sweepTransient(dir, restorable = async () => true) {
   let names;
   try {
     names = await fs.readdir(dir);
   } catch (err) {
     return;
   }
-  await Promise.all(names.map(async (name) => {
+  const doomed = [];
+  const asidesById = new Map();
+  for (const name of names) {
     const match = TRANSIENT_RE.exec(name);
-    if (!match) return;
-    const pid = Number(match[1]);
-    if (pid === process.pid || isPidAlive(pid)) return;
-    await fs.remove(path.join(dir, name)).catch(() => {});
-  }));
+    if (!match) continue;
+    const [, id, kind, pidText] = match;
+    if (isPidAlive(Number(pidText))) continue;
+    const full = path.join(dir, name);
+    if (kind === 'old' && id !== '.' && id !== '..' && !/[\\/]/.test(id)) {
+      if (!asidesById.has(id)) asidesById.set(id, []);
+      asidesById.get(id).push(full);
+    } else {
+      doomed.push(full);
+    }
+  }
+  for (const [id, asides] of asidesById) {
+    if (await restorable(id)) doomed.push(...(await restoreNewestAside(path.join(dir, id), asides)));
+    else doomed.push(...asides);
+  }
+  await Promise.all(doomed.map(p => fs.remove(p).catch(() => {})));
 }
 
 function isPidAlive(pid) {
@@ -381,11 +472,44 @@ function isPidAlive(pid) {
   }
 }
 
+// True when a live process has staging/aside siblings for `id` in `dir`,
+// i.e. is installing it right now.
+async function installInProgress(dir, id) {
+  let names;
+  try {
+    names = await fs.readdir(dir);
+  } catch (err) {
+    return false;
+  }
+  return names.some((name) => {
+    const match = TRANSIENT_RE.exec(name);
+    return Boolean(match) && match[1] === id && isPidAlive(Number(match[3]));
+  });
+}
+
+// Whether ag-plugin's marker for `id` exists. Another process reinstalling
+// the same id moves the marker aside for a moment: that counts as present.
+// Checked again after the listing, in case that process finished meanwhile.
+async function hasMarker(pluginTarget, id) {
+  if (await pathPresent(pluginTarget)) return true;
+  if (await installInProgress(path.dirname(pluginTarget), id)) return true;
+  return pathPresent(pluginTarget);
+}
+
 async function installOne(plugin, { cache, basePluginDir, baseSkillDir }) {
   assertPluginId(plugin.id);
   const remote = isRemote(plugin);
   const skillTarget = path.join(path.resolve(baseSkillDir), plugin.id);
   const pluginTarget = path.join(path.resolve(basePluginDir), plugin.id);
+
+  // The runtime dir is shared with the user and other tools. A folder there
+  // without ag-plugin's marker is someone else's (e.g. a hand-written skill
+  // of the same name): never replace it. Every ag-plugin install, 3.3.1's
+  // included, has the marker, so reinstalls and updates are unaffected.
+  if (await pathPresent(skillTarget) && !(await hasMarker(pluginTarget, plugin.id))) {
+    throw new Error(`${skillTarget} exists but was not installed by ag-plugin; move or remove it first`);
+  }
+
   const { sourceDir, sourceFile } = await resolveSourceFresh(plugin, cache);
 
   let populate;
@@ -412,9 +536,11 @@ async function installOne(plugin, { cache, basePluginDir, baseSkillDir }) {
     populate = dest => fs.copy(sourceDir, dest, copyOpts);
   }
 
-  // PLUGIN_DIR is the canonical "installed" marker (see getInstalledPlugins)
-  // and is swapped in last.
-  await installTransactional([skillTarget, pluginTarget], populate);
+  // PLUGIN_DIR is the canonical "installed" marker (see getInstalledPlugins).
+  // It is swapped in first: an interrupted install then shows up as installed
+  // (and can be reinstalled or uninstalled) instead of leaving a runtime
+  // folder that the check above would treat as someone else's.
+  await installTransactional([pluginTarget, skillTarget], populate);
 }
 
 // Install registry entries by id into the given scope ('user' = global,
@@ -436,8 +562,10 @@ async function installPluginsCore(selectedIds, registry, scope) {
   }
 
   const ids = [...new Set(selectedIds)];
-  await sweepTransient(baseSkillDir);
+  // Markers first: a runtime copy is only restored for a plugin that is
+  // (still) installed.
   await sweepTransient(basePluginDir);
+  await sweepTransient(baseSkillDir, id => pathPresent(path.join(path.resolve(basePluginDir), id)));
   const caches = await prepareSourceCaches(ids.map(id => byId.get(id)).filter(Boolean));
 
   for (const id of ids) {
@@ -462,6 +590,30 @@ async function installPluginsCore(selectedIds, registry, scope) {
   return results;
 }
 
+async function isRealDirectory(target) {
+  try {
+    return (await fs.lstat(target)).isDirectory();
+  } catch (err) {
+    return false;
+  }
+}
+
+// True when `dir` is a real folder whose SKILL.md is byte-identical to the
+// one in `markerDir`: a copy ag-plugin wrote together with that marker, not a
+// hand-made skill that happens to share the id.
+async function isMirrorOf(dir, markerDir) {
+  if (!(await isRealDirectory(dir))) return false;
+  try {
+    const [mirror, marker] = await Promise.all([
+      fs.readFile(path.join(dir, 'SKILL.md')),
+      fs.readFile(path.join(markerDir, 'SKILL.md'))
+    ]);
+    return mirror.equals(marker);
+  } catch (err) {
+    return false;
+  }
+}
+
 // Remove an installed plugin from the given scope. Resolves true if it was
 // installed (canonical PLUGIN_DIR marker present) and has been removed.
 // Folders that only exist in SKILLS_DIR were not installed by ag-plugin (the
@@ -478,6 +630,18 @@ async function uninstallPlugin(id, scope) {
 
   if (!(await pathPresent(pluginTarget))) return false;
   if (await pathPresent(skillTarget)) await fs.remove(skillTarget);
+  if (SCOPES_COLLIDE) {
+    // Run from the home directory, both scopes share this marker. 3.3.1 let
+    // a "project" install from $HOME write ~/.agents/skills/<id> next to
+    // ~/.antigravity/plugins/<id>: remove that mirror with the marker, or it
+    // stays behind forever. Only a real folder with the marker's SKILL.md; a
+    // symlink or a different skill of the same name is the user's.
+    const otherSkillDir = scope === 'user' ? LOCAL_SKILLS_DIR : GLOBAL_SKILLS_DIR;
+    const otherSkillTarget = path.join(path.resolve(otherSkillDir), id);
+    if (otherSkillTarget !== skillTarget && await isMirrorOf(otherSkillTarget, pluginTarget)) {
+      await fs.remove(otherSkillTarget);
+    }
+  }
   await fs.remove(pluginTarget);
   return true;
 }

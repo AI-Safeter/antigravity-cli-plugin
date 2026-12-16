@@ -7,6 +7,7 @@
 // Values are resolved once, at require time. Tests that need a sandbox must set
 // the env vars before the first require of this module.
 
+const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
@@ -40,12 +41,38 @@ const GLOBAL_SKILLS_DIR = process.env.AG_PLUGIN_SKILLS_DIR
 const LOCAL_PLUGIN_DIR = path.join(process.cwd(), '.antigravity', 'plugins');
 const LOCAL_SKILLS_DIR = path.join(process.cwd(), '.agents', 'skills');
 
+// Physical location of `dir`, which need not exist yet: the real path of its
+// nearest existing ancestor with the missing tail appended. process.cwd() is
+// always physical while os.homedir() and AG_PLUGIN_HOME are not (a symlinked
+// /home on Fedora Atomic or FreeBSD, macOS's /var -> /private/var), so plain
+// string comparison would miss that two paths are the same folder.
+function physicalPath(dir) {
+  let current = path.resolve(dir);
+  const tail = [];
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync(current), ...tail.reverse());
+    } catch (err) {
+      const parent = path.dirname(current);
+      if (parent === current) return path.resolve(dir);
+      tail.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+// True when `a` and `b` name the same folder (case-insensitively on Windows).
+function samePath(a, b, platform = process.platform) {
+  const fold = (p) => (platform === 'win32' ? p.toLowerCase() : p);
+  return fold(physicalPath(a)) === fold(physicalPath(b));
+}
+
 // True when the project scope would write into the user scope's directories,
 // e.g. when ag-plugin runs from the home directory (./.antigravity/plugins ==
 // ~/.antigravity/plugins). Callers must not treat the two scopes as distinct then.
 const SCOPES_COLLIDE =
-  path.resolve(LOCAL_PLUGIN_DIR) === path.resolve(GLOBAL_PLUGIN_DIR) ||
-  path.resolve(LOCAL_SKILLS_DIR) === path.resolve(GLOBAL_SKILLS_DIR);
+  samePath(LOCAL_PLUGIN_DIR, GLOBAL_PLUGIN_DIR) ||
+  samePath(LOCAL_SKILLS_DIR, GLOBAL_SKILLS_DIR);
 
 module.exports = {
   PACKAGE_ROOT,
@@ -54,6 +81,8 @@ module.exports = {
   SOURCE_ID_RE,
   NEW_SOURCE_ID_RE,
   getCacheDir,
+  physicalPath,
+  samePath,
   SCOPES_COLLIDE,
 
   // User-side state

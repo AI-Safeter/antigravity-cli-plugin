@@ -2,7 +2,9 @@
 //
 // Resolution order:
 //   1. user registry (USER_REGISTRY_PATH, written by Sync) if its schemaVersion
-//      matches; an outdated one is rebuilt;
+//      matches; an outdated one is rebuilt. One written by another release
+//      (packageVersion differs) is merged with this release's shipped catalog
+//      first (see upgradeUserRegistry);
 //   2. otherwise the registry shipped in the npm package;
 //   3. rebuild from the source cache when neither is usable (missing/corrupt).
 // A rebuild first tries a best-effort sync of missing remote sources and falls
@@ -10,7 +12,13 @@
 
 const fs = require('fs-extra');
 const chalk = require('chalk');
-const { USER_REGISTRY_PATH, SHIPPED_REGISTRY_PATH, CATEGORIES_PATH } = require('./paths');
+const {
+  USER_REGISTRY_PATH,
+  SHIPPED_REGISTRY_PATH,
+  SHIPPED_SOURCES_PATH,
+  CATEGORIES_PATH,
+  PACKAGE_JSON_PATH
+} = require('./paths');
 const { sanitizeText } = require('../cli/sanitize');
 
 function extractPlugins(data) {
@@ -21,6 +29,71 @@ function extractPlugins(data) {
     return { plugins: data.plugins, schemaVersion: data.schemaVersion || 0 };
   }
   throw new Error('Registry format is invalid.');
+}
+
+function packageVersionOf(data) {
+  return data && !Array.isArray(data) && typeof data.packageVersion === 'string' ? data.packageVersion : null;
+}
+
+async function readJsonOrNull(file) {
+  try {
+    return await fs.readJson(file);
+  } catch (err) {
+    return null;
+  }
+}
+
+async function currentPackageVersion() {
+  const pkg = await readJsonOrNull(PACKAGE_JSON_PATH);
+  return pkg && typeof pkg.version === 'string' ? pkg.version : null;
+}
+
+function sourceIdOf(plugin) {
+  return plugin && plugin.source ? plugin.source : 'local';
+}
+
+// A user registry written by another release (3.3.1 wrote none) still lists
+// that release's catalog: skills re-pointed or added since would be
+// "Unknown plugin id" until the user syncs. Rebuild it offline from this
+// release's shipped catalog (entries of sources enabled in the user's
+// sources.json) plus the old registry's entries of custom sources, which
+// only a sync could index. Written back stamped with this version, so this
+// runs once per upgrade. Resolves the merged plugin list.
+async function upgradeUserRegistry(userPlugins, { schemaVersion, packageVersion }) {
+  const sourcesStore = require('./sources');
+  const [shippedData, shippedSourcesRaw, sources] = await Promise.all([
+    fs.readJson(SHIPPED_REGISTRY_PATH),
+    readJsonOrNull(SHIPPED_SOURCES_PATH),
+    sourcesStore.loadSources()
+  ]);
+  const shipped = extractPlugins(shippedData).plugins;
+  const sourceList = Array.isArray(sources) ? sources.filter(s => s && typeof s.id === 'string') : [];
+  const enabled = new Set(sourceList.filter(s => s.enabled).map(s => s.id));
+  const builtin = new Set(['local']);
+  for (const s of Array.isArray(shippedSourcesRaw) ? shippedSourcesRaw : []) {
+    if (s && s.builtin && typeof s.id === 'string') builtin.add(s.id);
+  }
+  for (const s of sourceList) if (s.builtin) builtin.add(s.id);
+
+  const merged = [];
+  const seen = new Set();
+  const add = (plugin) => {
+    if (!plugin || typeof plugin.id !== 'string' || seen.has(plugin.id)) return;
+    seen.add(plugin.id);
+    merged.push(plugin);
+  };
+  shipped.filter(p => enabled.has(sourceIdOf(p))).forEach(add);
+  userPlugins.filter(p => !builtin.has(sourceIdOf(p))).forEach(add);
+
+  const data = { schemaVersion };
+  if (packageVersion) data.packageVersion = packageVersion;
+  data.plugins = merged;
+  try {
+    await sourcesStore.writeJsonAtomic(USER_REGISTRY_PATH, data);
+  } catch (err) {
+    // Read-only home: use the merged list for this run, retry next time.
+  }
+  return merged;
 }
 
 async function readRegistryFile(p) {
@@ -63,10 +136,19 @@ async function getRegistry({ log: logOption, deps } = {}) {
 
   try {
     if (await fs.pathExists(USER_REGISTRY_PATH)) {
-      const { plugins, schemaVersion } = await readRegistryFile(USER_REGISTRY_PATH);
+      const data = await fs.readJson(USER_REGISTRY_PATH);
+      const { plugins, schemaVersion } = extractPlugins(data);
       if (schemaVersion !== REGISTRY_SCHEMA_VERSION) {
         warn(`Registry schema is outdated (${schemaVersion} -> ${REGISTRY_SCHEMA_VERSION}). Rebuilding...`);
         return (await rebuildAndRead()).plugins;
+      }
+      const version = await currentPackageVersion();
+      if (version && packageVersionOf(data) !== version) {
+        try {
+          return await upgradeUserRegistry(plugins, { schemaVersion, packageVersion: version });
+        } catch (err) {
+          return plugins; // shipped catalog unreadable: keep what we have
+        }
       }
       return plugins;
     }

@@ -9,6 +9,14 @@ const IS_WINDOWS = process.platform === 'win32';
 // After SIGTERM on timeout, how long git gets to clean up before SIGKILL.
 const KILL_GRACE_MS = 2000;
 
+// Largest delay setTimeout accepts. Anything above overflows to 1 ms (with a
+// TimeoutOverflowWarning), so longer timeouts are treated as "no limit".
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+
+// Used to make ssh fail instead of prompting, unless the user configured
+// their own ssh command (see sshCommandConfigured).
+const BATCH_SSH_COMMAND = 'ssh -o BatchMode=yes';
+
 // Variables that would point git at another repository, index or object
 // store than the one in `cwd` (e.g. when ag-plugin runs from a git hook).
 const REPO_ENV_VARS = new Set([
@@ -39,20 +47,62 @@ function stripControlChars(text) {
   return String(text).replace(CONTROL_CHARS_RE, '');
 }
 
-// Environment for non-interactive git: a private, renamed or mistyped repo
-// must fail fast instead of blocking forever on a credential or host-key
-// prompt that the user can't see behind a spinner. `extra` wins over
-// everything (callers use it for GIT_CEILING_DIRECTORIES).
-function nonInteractiveEnv(extra = {}, base = process.env) {
+function withoutRepoVars(base) {
   const env = {};
   for (const [key, value] of Object.entries(base)) {
     // Windows env names are case-insensitive.
     if (REPO_ENV_VARS.has(IS_WINDOWS ? key.toUpperCase() : key)) continue;
     env[key] = value;
   }
+  return env;
+}
+
+// Whether git config (system/global, incl. includes) sets core.sshCommand.
+// GIT_SSH_COMMAND beats core.sshCommand, so injecting BatchMode over it would
+// drop the user's per-key ssh setup or Git for Windows' "external OpenSSH"
+// choice. Asked once per process; a failing query counts as "not set".
+let sshConfigCache = null;
+
+function sshCommandConfigured() {
+  if (sshConfigCache === null) {
+    let configured = false;
+    try {
+      const res = spawnSync('git', ['config', '--get', 'core.sshCommand'], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+        encoding: 'utf8',
+        env: withoutRepoVars(process.env),
+        timeout: 10000,
+        windowsHide: true
+      });
+      configured = res.status === 0 && String(res.stdout || '').trim() !== '';
+    } catch (err) {
+      configured = false;
+    }
+    sshConfigCache = configured;
+  }
+  return sshConfigCache;
+}
+
+// Tests: forget the cached core.sshCommand lookup.
+function resetSshConfigCache() {
+  sshConfigCache = null;
+}
+
+// Environment for non-interactive git: a private, renamed or mistyped repo
+// must fail fast instead of blocking forever on a credential or host-key
+// prompt that the user can't see behind a spinner. `extra` wins over
+// everything (callers use it for GIT_CEILING_DIRECTORIES).
+// ssh gets BatchMode only when the user has no ssh command of their own
+// (GIT_SSH_COMMAND, GIT_SSH or core.sshCommand). Without it, ssh still can't
+// prompt on POSIX: async git runs detached, in a session with no controlling
+// terminal.
+function nonInteractiveEnv(extra = {}, base = process.env) {
+  const env = withoutRepoVars(base);
   env.GIT_TERMINAL_PROMPT = '0';
   env.GCM_INTERACTIVE = 'never';
-  if (!env.GIT_SSH_COMMAND && !env.GIT_SSH) env.GIT_SSH_COMMAND = 'ssh -o BatchMode=yes';
+  if (!env.GIT_SSH_COMMAND && !env.GIT_SSH && !sshCommandConfigured()) {
+    env.GIT_SSH_COMMAND = BATCH_SSH_COMMAND;
+  }
   for (const [key, value] of Object.entries(LOW_SPEED_DEFAULTS)) {
     if (env[key] === undefined || env[key] === '') env[key] = value;
   }
@@ -161,7 +211,7 @@ function killTree(child, signal) {
 
 // Asynchronous git: keeps the event loop (and therefore UI spinners) alive and
 // lets callers run several network operations concurrently.
-//   timeoutMs  overall cap; 0 / undefined = none
+//   timeoutMs  overall cap; 0 / undefined / above MAX_TIMEOUT_MS = none
 //   env        extra environment variables
 // Resolves { stdout, stderr }; rejects with
 //   `git <subcmd> exited with code N: <stderr>`
@@ -245,7 +295,7 @@ function runGitAsync(args, { cwd, timeoutMs, env } = {}) {
       finish(new Error(withStderr(`git ${subcmd} exited with code ${code}`, stderr)));
     });
 
-    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0 && timeoutMs <= MAX_TIMEOUT_MS) {
       timer = setTimeout(() => {
         timedOut = true;
         // SIGTERM first so `git clone` can remove its half-written directory.
@@ -263,8 +313,11 @@ function runGitAsync(args, { cwd, timeoutMs, env } = {}) {
 }
 
 module.exports = {
+  MAX_TIMEOUT_MS,
   runGit,
   runGitAsync,
   nonInteractiveEnv,
+  sshCommandConfigured,
+  resetSshConfigCache,
   stripControlChars
 };

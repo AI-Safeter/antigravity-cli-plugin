@@ -19,7 +19,9 @@ const DEFAULT_SOURCES = [
 // caught much earlier by git's low-speed abort (see core/git.js), so this
 // only has to stop the pathological case and can be generous: a shallow
 // clone of a big source is hundreds of MB on a possibly slow link.
-//   AG_PLUGIN_GIT_TIMEOUT_MS=<ms> overrides it; 0 disables the cap.
+//   AG_PLUGIN_GIT_TIMEOUT_MS=<ms> overrides it; 0, or anything above
+//   git.MAX_TIMEOUT_MS (~24.8 days), disables the cap. Values that are not
+//   numbers >= 0 are ignored.
 const GIT_NETWORK_TIMEOUT_MS = 60 * 60 * 1000;
 // Repo-local metadata commands (config --get) should be near-instant.
 const GIT_LOCAL_TIMEOUT_MS = 60 * 1000;
@@ -34,7 +36,10 @@ function networkTimeoutMs(env = process.env) {
   const raw = env.AG_PLUGIN_GIT_TIMEOUT_MS;
   if (raw === undefined || String(raw).trim() === '') return GIT_NETWORK_TIMEOUT_MS;
   const n = Number(raw);
-  return Number.isFinite(n) && n >= 0 ? n : GIT_NETWORK_TIMEOUT_MS;
+  if (Number.isNaN(n) || n < 0) return GIT_NETWORK_TIMEOUT_MS;
+  // setTimeout can't wait longer (it would fire after 1 ms instead).
+  if (n > git.MAX_TIMEOUT_MS) return 0;
+  return n;
 }
 
 function firstLine(text) {
@@ -159,6 +164,7 @@ async function readState() {
 }
 
 async function recordMigration(state, id) {
+  if (state.migrations.includes(id)) return;
   try {
     await writeJsonAtomic(STATE_PATH, { ...state, migrations: [...state.migrations, id] });
   } catch (err) {
@@ -174,8 +180,8 @@ async function migrateUserSources(userRaw) {
   if (state.migrations.includes(DISABLE_AWESOME_MIGRATION)) return userRaw;
 
   // No (readable) user file: nothing to migrate, and read-only commands must
-  // not write anything. saveSources() records the migration when it creates
-  // the user file, since a file written by this version is already migrated.
+  // not write anything. saveSources() records the migration whenever it
+  // writes, since a file written by this version is already migrated.
   if (!Array.isArray(userRaw)) return userRaw;
 
   let changed = false;
@@ -186,14 +192,15 @@ async function migrateUserSources(userRaw) {
     }
     return s;
   });
-  if (changed) {
-    try {
-      await saveSources(migrated);
-    } catch (err) {
-      return migrated; // not persisted: apply for this run, retry next time
-    }
+  if (!changed) {
+    await recordMigration(state, DISABLE_AWESOME_MIGRATION);
+    return migrated;
   }
-  await recordMigration(state, DISABLE_AWESOME_MIGRATION);
+  try {
+    await saveSources(migrated); // records the migration
+  } catch (err) {
+    // not persisted: apply for this run, retry next time
+  }
   return migrated;
 }
 
@@ -231,16 +238,11 @@ async function loadSources({ seed = false } = {}) {
 
 async function saveSources(sources) {
   if (!Array.isArray(sources)) throw new TypeError('saveSources expects an array of sources');
-  const created = !(await fs.pathExists(USER_SOURCES_PATH));
   await writeJsonAtomic(USER_SOURCES_PATH, sources);
-  if (created) {
-    // A user file written by this version needs no 3.3.1 migration; record it
-    // so a source the user enables on purpose is never disabled again.
-    const state = await readState();
-    if (!state.migrations.includes(DISABLE_AWESOME_MIGRATION)) {
-      await recordMigration(state, DISABLE_AWESOME_MIGRATION);
-    }
-  }
+  // Whatever this version writes needs no 3.3.1 migration, whether it created
+  // the file or replaced a corrupt or shared (dotfiles) one: record it so a
+  // source the user enables on purpose is never disabled again.
+  await recordMigration(await readState(), DISABLE_AWESOME_MIGRATION);
 }
 
 // ---------------------------------------------------------------------------
@@ -267,9 +269,49 @@ function isPidAlive(pid) {
   }
 }
 
-// Remove `<id>.tmp-<pid>-<rand>` (interrupted clones) and `<id>.old-<pid>-<rand>`
-// (caches set aside during a swap) leftovers of processes that died (SIGKILL,
-// Ctrl+C, power loss). Those of live processes are left alone.
+async function pathPresent(target) {
+  // lstat: a dangling symlink still occupies the name.
+  try {
+    await fs.lstat(target);
+    return true;
+  } catch (err) {
+    return false;
+  }
+}
+
+// Mtime of `dir` in ms, or 0.
+async function mtimeOf(dir) {
+  try {
+    return (await fs.lstat(dir)).mtimeMs;
+  } catch (err) {
+    return 0;
+  }
+}
+
+// Of the `stale` copies a dead process set aside, move the newest back to
+// `target` if a crash inside a two-rename swap left `target` missing. Returns
+// the entries still to delete. Shared by the cache and install sweepers.
+async function restoreNewestAside(target, stale) {
+  if (stale.length === 0 || await pathPresent(target)) return stale;
+  const withTimes = await Promise.all(stale.map(async dir => ({ dir, mtime: await mtimeOf(dir) })));
+  withTimes.sort((a, b) => b.mtime - a.mtime);
+  const [newest, ...rest] = withTimes.map(entry => entry.dir);
+  try {
+    await renameWithRetry(newest, target);
+  } catch (err) {
+    // Another process restored or re-created the target first: ours is
+    // redundant. If the target is still missing, keep ours for next time.
+    if (await pathPresent(target)) return [newest, ...rest];
+  }
+  return rest;
+}
+
+// Leftovers of processes that died (SIGKILL, Ctrl+C, power loss) next to a
+// cache: `<id>.tmp-<pid>-<rand>` (interrupted clones) are deleted;
+// `<id>.old-<pid>-<rand>` (caches set aside during a swap) are deleted too,
+// unless the cache itself is missing (crash between the two renames of a
+// swap): then the newest one is moved back instead, so the offline copy is
+// never lost. Those of live processes are left alone.
 async function removeStaleTempDirs(cacheDir) {
   const parent = path.dirname(cacheDir);
   const base = path.basename(cacheDir);
@@ -279,14 +321,18 @@ async function removeStaleTempDirs(cacheDir) {
   } catch (err) {
     return;
   }
-  await Promise.all(entries.map(async (name) => {
-    if (!name.startsWith(`${base}.`)) return;
-    const match = /^\.(?:tmp|old)-(\d+)-[A-Za-z0-9]+$/.exec(name.slice(base.length));
-    if (!match) return;
-    const pid = Number(match[1]);
-    if (pid > 0 && (pid === process.pid || isPidAlive(pid))) return;
-    await fs.remove(path.join(parent, name)).catch(() => {});
-  }));
+  const tmps = [];
+  const olds = [];
+  for (const name of entries) {
+    if (!name.startsWith(`${base}.`)) continue;
+    const match = /^\.(tmp|old)-(\d+)-[A-Za-z0-9]+$/.exec(name.slice(base.length));
+    if (!match) continue;
+    const pid = Number(match[2]);
+    if (pid > 0 && (pid === process.pid || isPidAlive(pid))) continue;
+    (match[1] === 'old' ? olds : tmps).push(path.join(parent, name));
+  }
+  const doomed = [...tmps, ...(await restoreNewestAside(cacheDir, olds))];
+  await Promise.all(doomed.map(dir => fs.remove(dir).catch(() => {})));
 }
 
 async function renameWithRetry(from, to) {
@@ -401,6 +447,15 @@ function inCache(cacheDir, timeoutMs) {
   return { cwd: cacheDir, timeoutMs, env: { GIT_CEILING_DIRECTORIES: path.dirname(cacheDir) } };
 }
 
+// git aborted a transfer that stalled below GIT_HTTP_LOW_SPEED_LIMIT for
+// GIT_HTTP_LOW_SPEED_TIME (curl error 28), or curl gave up waiting. Like a
+// timeout, this is the network: a re-clone would just stall again.
+const NETWORK_STALL_RE = /Operation too slow|Operation timed out|\bcurl 28\b|low[ -]speed/i;
+
+function isNetworkStall(err) {
+  return Boolean(err) && NETWORK_STALL_RE.test(String(err.message || ''));
+}
+
 // Errors that mean "the cache can't be updated in place, clone it again".
 function recloneError(message) {
   const err = new Error(message);
@@ -436,9 +491,13 @@ async function updateCache(src, cacheDir, timeoutMs) {
     try {
       await git.runGitAsync(args, inCache(cacheDir, timeoutMs));
     } catch (err) {
-      // A timeout means the network is the problem: a re-clone would only
-      // spend the same time again. Anything else (corrupt checkout...) gets one.
+      // A timeout or stalled transfer means the network is the problem: a
+      // re-clone would only spend the same time again. Anything else
+      // (corrupt checkout...) gets one.
       if (err.timedOut) throw withTimeoutHint(err);
+      if (isNetworkStall(err)) {
+        throw new Error(`${err.message} (the transfer stalled: check your network and run sync again)`);
+      }
       err.reclone = true;
       throw err;
     }
@@ -574,6 +633,8 @@ module.exports = {
   renameWithRetry,
   syncSources,
   mapWithConcurrency,
+  restoreNewestAside,
+  isNetworkStall,
   writeFileAtomic,
   writeJsonAtomic
 };

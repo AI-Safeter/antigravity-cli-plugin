@@ -1,10 +1,35 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { runGit, runGitAsync, nonInteractiveEnv, stripControlChars } = require('./git');
+const { spawn } = require('child_process');
+const gitModule = require('./git');
+const { runGit, runGitAsync, nonInteractiveEnv, stripControlChars, resetSshConfigCache, MAX_TIMEOUT_MS } = gitModule;
 
 const posixOnly = process.platform === 'win32' ? it.skip : it;
+
+// Whether any process of group `pgid` is still running. Exited processes
+// that init has not reaped yet (zombies) still answer kill(); on Linux they
+// are told apart through /proc.
+function groupAlive(pgid) {
+  try {
+    process.kill(-pgid, 0);
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+  if (process.platform !== 'linux') return true;
+  for (const pid of fs.readdirSync('/proc').filter(n => /^\d+$/.test(n))) {
+    let stat;
+    try {
+      stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    } catch (err) {
+      continue;
+    }
+    const [state, , pgrp] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    if (Number(pgrp) === pgid && state !== 'Z') return true;
+  }
+  return false;
+}
 
 describe('git', () => {
   let tmp;
@@ -88,6 +113,74 @@ describe('git', () => {
       expect(process.listenerCount('SIGINT')).toBe(before);
     });
 
+    posixOnly('Ctrl+C kills the git process group and still terminates the CLI', async () => {
+      // A fake `git` on PATH that never finishes, with a helper in the
+      // background (a stand-in for git-remote-https / ssh). Both append to
+      // a heartbeat file while alive.
+      const dir = fs.mkdtempSync(path.join(tmp, 'sigint-'));
+      const bin = path.join(dir, 'bin');
+      const beat = path.join(dir, 'beat');
+      const pidFile = path.join(dir, 'pid');
+      fs.mkdirSync(bin);
+      fs.writeFileSync(path.join(bin, 'git'), [
+        '#!/bin/sh',
+        '[ "$1" = config ] && exit 1 # the core.sshCommand lookup: not set',
+        'echo $$ > "$AG_TEST_PIDFILE"',
+        '( while :; do echo h >> "$AG_TEST_BEAT"; sleep 0.05; done ) &',
+        'while :; do echo g >> "$AG_TEST_BEAT"; sleep 0.05; done',
+        ''
+      ].join('\n'), { mode: 0o755 });
+      const script = `
+        const { runGitAsync } = require(${JSON.stringify(require.resolve('./git'))});
+        runGitAsync(['clone', '--', 'https://example.invalid/x.git', 'x']).then(
+          () => process.exit(0),
+          () => process.exit(0) // must not be reached: Ctrl+C should end the process
+        );
+      `;
+      const child = spawn(process.execPath, ['-e', script], {
+        env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, AG_TEST_BEAT: beat, AG_TEST_PIDFILE: pidFile },
+        stdio: 'ignore'
+      });
+      const exited = new Promise(resolve => child.on('exit', (code, signal) => resolve({ code, signal })));
+      const size = () => (fs.existsSync(beat) ? fs.statSync(beat).size : 0);
+      let groupPid = null;
+      try {
+        const deadline = Date.now() + 10000;
+        while (size() < 8 && Date.now() < deadline) await new Promise(r => setTimeout(r, 25));
+        expect(size()).toBeGreaterThanOrEqual(8); // git and its helper are running
+        groupPid = Number(fs.readFileSync(pidFile, 'utf8'));
+
+        child.kill('SIGINT');
+        const { code, signal } = await exited;
+        expect(code === 0).toBe(false);
+        expect(signal === 'SIGINT' || code !== 0).toBe(true);
+
+        const deadline2 = Date.now() + 5000;
+        while (groupAlive(groupPid) && Date.now() < deadline2) await new Promise(r => setTimeout(r, 25));
+        expect(groupAlive(groupPid)).toBe(false);
+        const settled = size();
+        await new Promise(r => setTimeout(r, 300));
+        expect(size()).toBe(settled); // nothing in the group is left to write
+      } finally {
+        if (groupPid) { try { process.kill(-groupPid, 'SIGKILL'); } catch (err) { /* gone */ } }
+        child.kill('SIGKILL');
+      }
+    });
+
+    it('treats a timeout above the timer limit as no limit (no overflow to 1 ms)', async () => {
+      const warnings = [];
+      const onWarning = w => warnings.push(w.name);
+      process.on('warning', onWarning);
+      try {
+        const result = await runGitAsync(['--version'], { timeoutMs: MAX_TIMEOUT_MS + 1 });
+        expect(result.stdout).toMatch(/^git version/);
+        await new Promise(r => setTimeout(r, 20));
+      } finally {
+        process.off('warning', onWarning);
+      }
+      expect(warnings).not.toContain('TimeoutOverflowWarning');
+    });
+
     it('ignores GIT_DIR and friends inherited from the parent environment', async () => {
       const repo = path.join(tmp, 'env-repo');
       fs.mkdirSync(repo);
@@ -123,6 +216,33 @@ describe('git', () => {
   });
 
   describe('nonInteractiveEnv', () => {
+    // core.sshCommand is looked up once per process: point git at a config
+    // without one (no system config) so these tests don't depend on the
+    // machine's ~/.gitconfig.
+    const saved = {};
+    const setGitConfig = (content) => {
+      const file = path.join(tmp, `gitconfig-${Math.random().toString(16).slice(2)}`);
+      fs.writeFileSync(file, content);
+      process.env.GIT_CONFIG_GLOBAL = file;
+      process.env.GIT_CONFIG_NOSYSTEM = '1';
+      resetSshConfigCache();
+      return file;
+    };
+
+    beforeAll(() => {
+      for (const key of ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM']) saved[key] = process.env[key];
+    });
+
+    beforeEach(() => setGitConfig(''));
+
+    afterAll(() => {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      resetSshConfigCache();
+    });
+
     const base = {
       PATH: '/bin',
       GIT_DIR: '/x/.git',
@@ -161,6 +281,37 @@ describe('git', () => {
 
     it('applies extra variables last', () => {
       expect(nonInteractiveEnv({ GIT_CEILING_DIRECTORIES: '/c' }, base).GIT_CEILING_DIRECTORIES).toBe('/c');
+    });
+
+    it("never overrides the user's core.sshCommand with BatchMode", () => {
+      setGitConfig('[core]\n\tsshCommand = ssh -i ~/.ssh/work_key -o IdentitiesOnly=yes\n');
+      expect(gitModule.sshCommandConfigured()).toBe(true);
+      expect(nonInteractiveEnv({}, base)).not.toHaveProperty('GIT_SSH_COMMAND');
+      expect(nonInteractiveEnv({}, { GIT_SSH_COMMAND: 'ssh -v' }).GIT_SSH_COMMAND).toBe('ssh -v');
+    });
+
+    it('also sees core.sshCommand set through an include', () => {
+      const inner = path.join(tmp, 'gitconfig-inner');
+      fs.writeFileSync(inner, '[core]\n\tsshCommand = C:/Windows/System32/OpenSSH/ssh.exe\n');
+      setGitConfig(`[include]\n\tpath = ${inner.split(path.sep).join('/')}\n`);
+      expect(nonInteractiveEnv({}, base)).not.toHaveProperty('GIT_SSH_COMMAND');
+    });
+
+    it('asks git config once per process', () => {
+      const file = setGitConfig('');
+      expect(nonInteractiveEnv({}, base).GIT_SSH_COMMAND).toBe('ssh -o BatchMode=yes');
+      fs.writeFileSync(file, '[core]\n\tsshCommand = ssh -i key\n');
+      expect(nonInteractiveEnv({}, base).GIT_SSH_COMMAND).toBe('ssh -o BatchMode=yes'); // cached
+      resetSshConfigCache();
+      expect(nonInteractiveEnv({}, base)).not.toHaveProperty('GIT_SSH_COMMAND');
+    });
+
+    posixOnly('git itself sees no GIT_SSH_COMMAND when core.sshCommand is set', async () => {
+      const alias = ['-c', 'alias.sshcheck=!echo "cmd=$GIT_SSH_COMMAND"', 'sshcheck'];
+      setGitConfig('[core]\n\tsshCommand = my-ssh -i key\n');
+      expect((await runGitAsync(alias)).stdout.trim()).toBe('cmd=');
+      setGitConfig('');
+      expect((await runGitAsync(alias)).stdout.trim()).toBe('cmd=ssh -o BatchMode=yes');
     });
   });
 

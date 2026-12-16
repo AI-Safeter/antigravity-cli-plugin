@@ -37,7 +37,7 @@ The first run reads the registry that ships with the package, so the catalog is 
 
 - The first run after the upgrade refreshes your catalog (`~/.antigravity/registry.json`) from the one shipped in the package, without network access, so new and re-pointed skills appear right away. Skills from your custom sources are kept. Run `ag-plugin sync` to pull the latest upstream content.
 - The `antigravity-awesome-skills` source is disabled once, because it added a clone but no catalog entries (see [Upstream sources](#upstream-sources)). One-time migrations like this are recorded in `~/.antigravity/state.json`.
-- If you installed skills with project scope from your home directory in 3.3.1, their runtime copies went to `~/.agents/skills/`. `ag-plugin uninstall <id>` now removes that leftover copy too.
+- If you installed skills with project scope from your home directory in 3.3.1, their runtime copies went to `~/.agents/skills/`. `ag-plugin uninstall <id>`, run from your home directory, now removes that leftover copy too, as long as its SKILL.md still matches the installed one.
 
 ## Interface
 
