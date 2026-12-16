@@ -57,13 +57,18 @@ async function run(argv, io = {}) {
       case 'dashboard':
         throw new UsageError('No command given.');
       case 'version':
-        out.print(readVersion());
+        if (out.json) out.emitJson({ version: readVersion() });
+        else out.print(readVersion());
         return EXIT_OK;
-      case 'help':
-        out.print(parsed.topic
+      case 'help': {
+        // out.c has colors disabled in JSON mode, so `usage` is plain text.
+        const usage = parsed.topic
           ? formatCommandHelp(parsed.topic, { c: out.c })
-          : formatGlobalHelp({ c: out.c, version: readVersion() }));
+          : formatGlobalHelp({ c: out.c, version: readVersion() });
+        if (out.json) out.emitJson({ command: parsed.topic || null, usage });
+        else out.print(usage);
         return EXIT_OK;
+      }
       default: {
         const commands = createCommands(deps);
         const restoreConsole = out.json ? guardConsole(stderr) : null;

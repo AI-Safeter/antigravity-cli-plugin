@@ -13,8 +13,15 @@ const {
   LOCAL_PLUGIN_DIR,
   LOCAL_SKILLS_DIR,
   LEGACY_MIGRATION_FLAG,
-  LEGACY_GLOBAL_SKILLS_DIR
+  LEGACY_GLOBAL_SKILLS_DIR,
+  NEW_SOURCE_ID_RE,
+  SCOPES_COLLIDE
 } = require('./core/paths');
+// Registry entries, installed folder names, source names/URLs and error
+// messages come from upstream repositories or user-editable files: every such
+// string goes through these before it reaches a prompt, note or console line.
+// safe(): one row (lists, messages); safeBlock(): multi-line (note bodies).
+const { sanitizeLine: safe, sanitizeText: safeBlock } = require('./cli/sanitize');
 
 // Interactive-only modules are required on first use so scripted commands
 // (`ag-plugin list --json`, `--version`, ...) start fast and stay side-effect free.
@@ -29,6 +36,7 @@ const sourcesStore = lazy(() => require('./core/sources'));
 const registryStore = lazy(() => require('./core/registry'));
 const searchPrompt = lazy(() => require('./ui/search-prompt'));
 const cliCommands = lazy(() => require('./cli/commands'));
+const sourceUrl = lazy(() => require('./core/source-url'));
 
 const V2_CYAN = chalk.hex('#22D3EE');
 const V2_VIOLET = chalk.hex('#8B5CF6');
@@ -61,6 +69,146 @@ function checkboxThemeWithEsc() {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Pure helpers (exported for tests): they build every prompt choice and note
+// body that contains upstream text, sanitized.
+
+function truncateLine(text, max) {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+// Installed state as the dashboard shows it. When project scope would be the
+// user scope (home directory) everything counts as user scope.
+function normalizeInstalledState(state, scopesCollide = SCOPES_COLLIDE) {
+  return cliCommands().normalizeInstalled(state, scopesCollide);
+}
+
+const PROJECT_SCOPE_UNAVAILABLE =
+  'Project scope is unavailable here: in your home directory it would be your user scope.';
+
+// Scope picker choices. `Separator` is inquirer's (injected for tests).
+function scopeChoices(scopesCollide, Separator) {
+  const choices = [{ name: '👤 User Scope (Global - available across all projects)', value: 'user' }];
+  if (scopesCollide) {
+    choices.push(new Separator(chalk.dim(PROJECT_SCOPE_UNAVAILABLE)));
+  } else {
+    choices.push({ name: '📂 Project Scope (Local - available in current workspace only)', value: 'project' });
+  }
+  return choices;
+}
+
+function categoryChoices(registry, categoriesMeta) {
+  const counts = {};
+  registry.forEach(p => {
+    const c = p.category || 'uncategorized';
+    counts[c] = (counts[c] || 0) + 1;
+  });
+  return [
+    { name: `🌐 All Categories (${registry.length})`, value: '__all__' },
+    ...categoriesMeta
+      .filter(c => counts[c.id])
+      .sort((a, b) => (a.order || 99) - (b.order || 99))
+      .map(c => ({ name: `${safe(c.label || c.id)} (${counts[c.id]})`, value: c.id }))
+  ];
+}
+
+function pluginChoice(p, installedSet) {
+  return {
+    name: `${installedSet.has(p.id) ? chalk.green('● ') : '  '}${safe(p.name || p.id)} (${safe(p.id)})`,
+    value: p.id,
+    description: truncateLine(safe(p.description || ''), 80)
+  };
+}
+
+function displayNameOf(registry, id) {
+  const p = registry.find(item => item.id === id);
+  return safe(p ? (p.name || id) : id);
+}
+
+// One choice per installed (scope, plugin) pair; value is "<scope>:<id>".
+function installedPluginChoices(registry, global, local) {
+  const label = (id) => {
+    const p = registry.find(item => item.id === id);
+    return p ? `${safe(p.name || id)} (${safe(id)})` : safe(id);
+  };
+  return [
+    ...global.map(id => ({ name: `👤 [Global] ${label(id)}`, value: `user:${id}` })),
+    ...local.map(id => ({ name: `📂 [Local] ${label(id)}`, value: `project:${id}` }))
+  ];
+}
+
+// [body, title] pairs for clack notes after an install.
+function installNotes(results) {
+  const notes = [];
+  if (results.success.length > 0) notes.push([results.success.map(safe).join(', '), 'Installed']);
+  if (results.fail.length > 0) notes.push([results.fail.map(safe).join('\n'), 'Errors']);
+  return notes;
+}
+
+// [body, title] pairs for clack notes after "Update all installed plugins".
+function updateNotes(res, registry) {
+  const scopeTag = (scope) => (scope === 'user' ? 'Global' : 'Local');
+  const notes = [];
+  if (res.updated.length > 0) {
+    notes.push([res.updated.map(u => `${displayNameOf(registry, u.id)} (${scopeTag(u.scope)})`).join(', '), 'Updated']);
+  }
+  if (res.skipped.length > 0) {
+    notes.push([res.skipped.map(u => `${safe(u.id)} (${scopeTag(u.scope)})`).join('\n'), 'Skipped (not in registry)']);
+  }
+  if (res.failed.length > 0) {
+    notes.push([res.failed.map(f => safe(f.error || `${f.id}: update failed`)).join('\n'), 'Errors']);
+  }
+  return notes;
+}
+
+function syncFailureNote(failed) {
+  return failed.map(f => `${safe(f.name || f.id)}: ${safe(f.error)}`).join('\n');
+}
+
+// Lines of the "Active Sources" overview in Manage Skill Sources.
+function sourceLines(sources) {
+  return sources.map(src => {
+    const status = src.enabled ? chalk.green('● Enabled') : chalk.gray('○ Disabled');
+    const urlText = src.url === 'local' ? chalk.dim('(Local plugins/)') : chalk.dim(`(${safe(src.url)})`);
+    return ` - ${chalk.cyan(safe(src.name || src.id))} [${safe(src.id)}] : ${status} ${urlText}`;
+  });
+}
+
+function sourceChoiceName(src) {
+  const name = safe(src.name || src.id);
+  const id = safe(src.id);
+  return name === id ? id : `${name} (${id})`;
+}
+
+// Validators of the "Add Custom Git Source" form: the same rules the core
+// applies (NEW_SOURCE_ID_RE, validateSourceUrl), checked before saving.
+function validateNewSourceId(value, sources) {
+  const id = typeof value === 'string' ? value.trim() : '';
+  if (!id) return 'ID is required.';
+  if (!NEW_SOURCE_ID_RE.test(id)) {
+    return 'Use lowercase letters, digits and "-", starting with a letter or digit (e.g. my-skills).';
+  }
+  if (sources.some(s => s && s.id === id)) return 'Source ID already exists.';
+  return true;
+}
+
+function validateNewSourceName(value) {
+  return safe(value) ? true : 'Name is required.';
+}
+
+function validateNewSourceUrl(value) {
+  const reason = sourceUrl().validateSourceUrl(typeof value === 'string' ? value.trim() : value);
+  return reason === null ? true : reason;
+}
+
+// The source record saved for a completed "Add Custom Git Source" form.
+function newSourceRecord({ id, name, url }) {
+  return { id: id.trim(), name: safe(name), url: url.trim(), enabled: true };
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard screens
+
 async function handleInstall(selectedIds, registry) {
   if (selectedIds.length === 0) return;
   const { spinner, note, confirm, isCancel } = clack();
@@ -76,10 +224,7 @@ async function handleInstall(selectedIds, registry) {
   try {
     scope = await runWithEscape(inquirer().select, {
       message: 'Select installation scope:',
-      choices: [
-        { name: '👤 User Scope (Global - available across all projects)', value: 'user' },
-        { name: '📂 Project Scope (Local - available in current workspace only)', value: 'project' }
-      ],
+      choices: scopeChoices(SCOPES_COLLIDE, inquirer().Separator),
       theme: CLACK_THEME
     });
   } catch (err) {
@@ -93,44 +238,25 @@ async function handleInstall(selectedIds, registry) {
   const results = await installPluginsCore(selectedIds, registry, scope);
 
   s.stop(`Installed ${results.success.length} plugins, ${results.fail.length} failed.`);
-
-  if (results.success.length > 0) {
-    note(results.success.join(', '), 'Installed');
-  }
-  if (results.fail.length > 0) {
-    note(results.fail.join('\n'), 'Errors');
-  }
+  for (const [body, title] of installNotes(results)) note(body, title);
 
   await pressEnter();
 }
 
 async function browseAndInstall(registry) {
   const { getInstalledPlugins, runWithEscape, isInquirerCancel, CLACK_THEME } = installer();
-  const { all: installed } = await getInstalledPlugins();
+  const { all: installed } = normalizeInstalledState(await getInstalledPlugins());
   const installedSet = new Set(installed);
   const categoriesMeta = registryStore().loadCategoriesMeta();
 
   // Step 1: ask which category to browse (or "All").
   let filteredRegistry = registry;
   if (categoriesMeta.length > 0) {
-    // Count plugins per category so we can show "(N)" hints.
-    const counts = {};
-    registry.forEach(p => {
-      const c = p.category || 'uncategorized';
-      counts[c] = (counts[c] || 0) + 1;
-    });
-    const categoryChoices = [
-      { name: `🌐 All Categories (${registry.length})`, value: '__all__' },
-      ...categoriesMeta
-        .filter(c => counts[c.id])
-        .sort((a, b) => (a.order || 99) - (b.order || 99))
-        .map(c => ({ name: `${c.label} (${counts[c.id]})`, value: c.id }))
-    ];
     let categoryChoice;
     try {
       categoryChoice = await runWithEscape(inquirer().select, {
         message: 'Browse by category:',
-        choices: categoryChoices,
+        choices: categoryChoices(registry, categoriesMeta),
         pageSize: 20,
         theme: CLACK_THEME
       });
@@ -162,11 +288,7 @@ async function browseAndInstall(registry) {
           value: SELECT_ALL,
           description: `${notInstalledCount} not yet installed`
         },
-        ...filteredRegistry.map(p => ({
-          name: `${installedSet.has(p.id) ? chalk.green('● ') : '  '}${p.name} (${p.id})`,
-          value: p.id,
-          description: (p.description || '').substring(0, 80)
-        }))
+        ...filteredRegistry.map(p => pluginChoice(p, installedSet))
       ],
       pageSize: 15,
       theme: checkboxThemeWithEsc()
@@ -188,7 +310,7 @@ async function browseAndInstall(registry) {
 
 async function searchAndInstall(registry) {
   const { getInstalledPlugins, isInquirerCancel } = installer();
-  const { all: installed } = await getInstalledPlugins();
+  const { all: installed } = normalizeInstalledState(await getInstalledPlugins());
 
   let selectedIds;
   try {
@@ -213,26 +335,9 @@ async function searchAndInstall(registry) {
   await handleInstall(selectedIds, registry);
 }
 
-// One choice per installed (scope, plugin) pair; value is "<scope>:<id>".
-function installedPluginChoices(registry, global, local) {
-  const label = (id) => {
-    const p = registry.find(item => item.id === id);
-    return p ? `${p.name} (${id})` : id;
-  };
-  return [
-    ...global.map(id => ({ name: `👤 [Global] ${label(id)}`, value: `user:${id}` })),
-    ...local.map(id => ({ name: `📂 [Local] ${label(id)}`, value: `project:${id}` }))
-  ];
-}
-
 function splitScopedValue(value) {
   const i = value.indexOf(':');
   return { scope: value.slice(0, i), id: value.slice(i + 1) };
-}
-
-function displayNameOf(registry, id) {
-  const p = registry.find(item => item.id === id);
-  return p ? p.name : id;
 }
 
 async function uninstallSelected(registry, pluginChoices) {
@@ -268,7 +373,7 @@ async function uninstallSelected(registry, pluginChoices) {
       await uninstallPlugin(id, scope);
       results.success.push(displayName);
     } catch (err) {
-      results.fail.push(`${displayName}: ${err.message}`);
+      results.fail.push(`${displayName}: ${safe(err.message)}`);
     }
   }
   if (results.fail.length === 0) {
@@ -302,22 +407,12 @@ async function updateAllInstalled(registry, installedState) {
   try {
     res = await updateInstalledPlugins(resolveDeps(), { registry, installed: installedState });
   } catch (err) {
-    s.stop(`Update failed: ${err.message}`);
+    s.stop(`Update failed: ${safe(err.message)}`);
     await pressEnter();
     return;
   }
   s.stop(`Updated ${res.updated.length} plugins, ${res.failed.length} failed.`);
-
-  const scopeTag = (scope) => (scope === 'user' ? 'Global' : 'Local');
-  if (res.updated.length > 0) {
-    note(res.updated.map(u => `${displayNameOf(registry, u.id)} (${scopeTag(u.scope)})`).join(', '), 'Updated');
-  }
-  if (res.skipped.length > 0) {
-    note(res.skipped.map(u => `${u.id} (${scopeTag(u.scope)})`).join('\n'), 'Skipped (not in registry)');
-  }
-  if (res.failed.length > 0) {
-    note(res.failed.map(f => f.error || `${f.id}: update failed`).join('\n'), 'Errors');
-  }
+  for (const [body, title] of updateNotes(res, registry)) note(body, title);
   await pressEnter();
 }
 
@@ -326,7 +421,7 @@ async function manageActivePlugins(registry) {
   const { getInstalledPlugins, runWithEscape, uninstallPlugin, CLACK_THEME } = installer();
 
   while (true) {
-    const installedState = await getInstalledPlugins();
+    const installedState = normalizeInstalledState(await getInstalledPlugins());
     const { global, local } = installedState;
 
     if (global.length === 0 && local.length === 0) {
@@ -401,7 +496,7 @@ async function manageActivePlugins(registry) {
           await uninstallPlugin(id, scope);
           s.stop(`Uninstalled ${displayName}.`);
         } catch (err) {
-          s.stop(`Failed: ${err.message}`);
+          s.stop(`Failed: ${safe(err.message)}`);
           await pressEnter();
         }
       }
@@ -422,12 +517,12 @@ async function syncAndRebuildRegistry(sources) {
     });
     s.stop(`Registry rebuilt successfully! Synced ${res.synced.length} repos, ${res.failed.length} failed.`);
     if (res.failed.length > 0) {
-      note(res.failed.map(f => `${f.name || f.id}: ${f.error}`).join('\n'), 'Sync Failures');
+      note(syncFailureNote(res.failed), 'Sync Failures');
     } else {
       note('All sources synced successfully. The registry is fully updated!', 'Sync Success');
     }
   } catch (err) {
-    s.stop(`Failed to rebuild registry: ${err.message}`);
+    s.stop(`Failed to rebuild registry: ${safe(err.message)}`);
   }
 
   await pressEnter('Press Enter to continue');
@@ -448,11 +543,7 @@ async function manageSources() {
     console.log(`\n${decorationLine}\n${titleLine}\n${decorationLine}\n`);
 
     console.log(chalk.bold('Active Sources:'));
-    sources.forEach(src => {
-      const status = src.enabled ? chalk.green('● Enabled') : chalk.gray('○ Disabled');
-      const urlText = src.url === 'local' ? chalk.dim('(Local plugins/)') : chalk.dim(`(${src.url})`);
-      console.log(` - ${chalk.cyan(src.name)} [${src.id}] : ${status} ${urlText}`);
-    });
+    sourceLines(sources).forEach(line => console.log(line));
     console.log('\n');
 
     let action;
@@ -486,9 +577,9 @@ async function manageSources() {
         selectedIds = await runWithEscape(checkbox, {
           message: 'Select sources to enable:',
           choices: sources.map(src => ({
-            name: src.name,
+            name: sourceChoiceName(src),
             value: src.id,
-            checked: src.enabled
+            checked: Boolean(src.enabled)
           })),
           theme: CLACK_THEME
         });
@@ -511,36 +602,26 @@ async function manageSources() {
       try {
         id = await runWithEscape(input, {
           message: 'Enter unique source ID (kebab-case):',
-          validate: (val) => {
-            if (!val) return 'ID is required.';
-            if (!/^[a-z0-9-]+$/.test(val)) return 'Must be lowercase kebab-case.';
-            if (sources.some(s => s.id === val)) return 'Source ID already exists.';
-            return true;
-          }
+          validate: (val) => validateNewSourceId(val, sources)
         });
 
         name = await runWithEscape(input, {
           message: 'Enter human-readable source name:',
-          validate: (val) => (val ? true : 'Name is required.')
+          validate: validateNewSourceName
         });
 
         url = await runWithEscape(input, {
           message: 'Enter Git repository URL:',
-          validate: (val) => {
-            if (!val) return 'URL is required.';
-            if (!val.startsWith('http://') && !val.startsWith('https://') && !val.startsWith('git@') && !val.startsWith('git+https://')) {
-              return 'Must be a valid HTTP/HTTPS or SSH git URL.';
-            }
-            return true;
-          }
+          validate: validateNewSourceUrl
         });
       } catch (err) {
         continue;
       }
 
-      sources.push({ id, name, url, enabled: true });
+      const record = newSourceRecord({ id, name, url });
+      sources.push(record);
       await saveSources(sources);
-      note(`Added source "${name}". Run 'Sync & Rebuild Registry' to index it.`, 'Sources');
+      note(`Added source "${record.name}". Run 'Sync & Rebuild Registry' to index it.`, 'Sources');
       await pressEnter('Press Enter to continue');
     }
 
@@ -557,7 +638,7 @@ async function manageSources() {
         selectedId = await runWithEscape(select, {
           message: 'Select custom source to remove:',
           choices: [
-            ...customSources.map(s => ({ name: s.name, value: s.id })),
+            ...customSources.map(s => ({ name: sourceChoiceName(s), value: s.id })),
             { name: '⬅️ Go back', value: 'back' }
           ],
           theme: CLACK_THEME
@@ -568,12 +649,12 @@ async function manageSources() {
 
       if (selectedId && selectedId !== 'back') {
         const confirmed = await confirm({
-          message: `Are you sure you want to remove the source "${selectedId}"? This will not delete its local cache.`
+          message: `Are you sure you want to remove the source "${safe(selectedId)}"? This will not delete its local cache.`
         });
         if (confirmed && !isCancel(confirmed)) {
           const updatedSources = sources.filter(s => s.id !== selectedId);
           await saveSources(updatedSources);
-          note(`Removed source "${selectedId}".`, 'Sources');
+          note(`Removed source "${safe(selectedId)}".`, 'Sources');
           await pressEnter('Press Enter to continue');
         }
       }
@@ -608,11 +689,15 @@ async function mainDashboard() {
   try {
     await fs.ensureDir(GLOBAL_PLUGIN_DIR);
     await fs.ensureDir(GLOBAL_SKILLS_DIR);
-    await fs.ensureDir(LOCAL_PLUGIN_DIR);
-    await fs.ensureDir(LOCAL_SKILLS_DIR);
+    // In the home directory the project folders are the user scope's (or a
+    // stray ~/.agents/skills): do not create them.
+    if (!SCOPES_COLLIDE) {
+      await fs.ensureDir(LOCAL_PLUGIN_DIR);
+      await fs.ensureDir(LOCAL_SKILLS_DIR);
+    }
     await migrateLegacySkills();
   } catch (err) {
-    console.warn(chalk.yellow(`\nWarning: Cannot access target directories or migrate old skills.\nGlobal: ${GLOBAL_PLUGIN_DIR}\nLocal: ${LOCAL_PLUGIN_DIR}\nReason: ${err.message}\n`));
+    console.warn(chalk.yellow(`\nWarning: Cannot access target directories or migrate old skills.\nGlobal: ${GLOBAL_PLUGIN_DIR}\nLocal: ${LOCAL_PLUGIN_DIR}\nReason: ${safe(err.message)}\n`));
   }
 
   const { runWithEscape, isInquirerCancel, CLACK_THEME } = installer();
@@ -647,7 +732,7 @@ async function mainDashboard() {
         console.log(chalk.gray('\nExiting antigravity-cli Plugin Manager...'));
         process.exit(0);
       }
-      console.error(chalk.red('\nError:'), err.message);
+      console.error(chalk.red('\nError:'), safeBlock(err.message));
       await pressEnter();
     }
   }
@@ -698,10 +783,30 @@ if (require.main === module) {
   main().then(
     (code) => { process.exitCode = code; },
     (err) => {
-      console.error(chalk.red('\nFatal Error:'), err.message);
+      console.error(chalk.red('\nFatal Error:'), safeBlock(err && err.message));
       process.exit(1);
     }
   );
 }
 
-module.exports = { main };
+module.exports = {
+  main,
+  // Dashboard screens and helpers, exported for tests.
+  screens: { handleInstall, browseAndInstall, manageActivePlugins, manageSources },
+  scopeChoices,
+  categoryChoices,
+  pluginChoice,
+  installedPluginChoices,
+  displayNameOf,
+  installNotes,
+  updateNotes,
+  syncFailureNote,
+  sourceLines,
+  sourceChoiceName,
+  validateNewSourceId,
+  validateNewSourceName,
+  validateNewSourceUrl,
+  newSourceRecord,
+  normalizeInstalledState,
+  PROJECT_SCOPE_UNAVAILABLE
+};

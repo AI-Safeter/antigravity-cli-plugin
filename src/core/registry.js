@@ -11,6 +11,7 @@
 const fs = require('fs-extra');
 const chalk = require('chalk');
 const { USER_REGISTRY_PATH, SHIPPED_REGISTRY_PATH, CATEGORIES_PATH } = require('./paths');
+const { sanitizeText } = require('../cli/sanitize');
 
 function extractPlugins(data) {
   // Accept both the current schema { schemaVersion, plugins: [...] } and the
@@ -26,16 +27,25 @@ async function readRegistryFile(p) {
   return extractPlugins(await fs.readJson(p));
 }
 
+// Default loggers. Messages carry skill ids, source names and git errors
+// from upstream repositories, so they are sanitized before reaching the
+// terminal (a custom `log` function sanitizes on its own, e.g. the CLI's
+// out.warn).
 function defaultWarn(msg) {
-  console.warn(chalk.yellow(msg));
+  console.warn(chalk.yellow(sanitizeText(msg)));
 }
 
-// options.log: undefined → warnings via console.warn and generateRegistry's
-// default logging; null → silent; function(msg) → receives warnings and is
-// passed through to generateRegistry.
+function defaultLog(msg) {
+  console.log(sanitizeText(msg));
+}
+
+// options.log: undefined → warnings via console.warn and generateRegistry
+// progress via console.log (both sanitized); null → silent; function(msg) →
+// receives warnings and is passed through to generateRegistry.
 // options.deps: { generateRegistry, REGISTRY_SCHEMA_VERSION } override (tests).
-async function getRegistry({ log, deps } = {}) {
-  const warn = log === undefined ? defaultWarn : (typeof log === 'function' ? log : () => {});
+async function getRegistry({ log: logOption, deps } = {}) {
+  const warn = logOption === undefined ? defaultWarn : (typeof logOption === 'function' ? logOption : () => {});
+  const log = logOption === undefined ? defaultLog : logOption;
   const { generateRegistry, REGISTRY_SCHEMA_VERSION } = deps || require('../../scripts/update-registry');
 
   const rebuildAndRead = async () => {

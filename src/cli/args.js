@@ -91,8 +91,8 @@ const COMMANDS = {
   },
   help: {
     summary: 'Show help for a command',
-    usage: 'help [command]',
-    options: {},
+    usage: 'help [command] [--json]',
+    options: { json: JSON_OPTION },
     positionals: { min: 0, max: 1, name: 'command' }
   }
 };
@@ -112,6 +112,8 @@ function suggestCommand(input) {
   if (COMMAND_HINTS[lower]) return [COMMAND_HINTS[lower]];
   return closest(lower, COMMAND_NAMES, { max: 1, maxDistance: 2 });
 }
+
+const GLOBAL_FLAGS = new Set(['-h', '--help', '-v', '--version']);
 
 function wantsJson(argv) {
   for (const arg of argv) {
@@ -160,10 +162,13 @@ function translateParseError(err, command, spec) {
 function parseCli(argv) {
   if (!argv || argv.length === 0) return { command: 'dashboard' };
 
-  const [first, ...rest] = argv;
+  // --json may also come first when it accompanies a global flag
+  // (`ag-plugin --json --version`).
+  const args = argv[0] === '--json' && GLOBAL_FLAGS.has(argv[1]) ? argv.slice(1) : argv;
+  const [first, ...rest] = args;
   if (first === '-h' || first === '--help') {
-    const topic = rest[0] && COMMANDS[rest[0]] ? rest[0] : null;
-    return { command: 'help', topic };
+    const topicArg = rest.find(arg => arg !== '--json');
+    return { command: 'help', topic: topicArg && COMMANDS[topicArg] ? topicArg : null };
   }
   if (first === '-v' || first === '--version') return { command: 'version' };
   if (first.startsWith('-')) {
@@ -297,7 +302,7 @@ function formatGlobalHelp({ c, version } = {}) {
     table([
       ['-h, --help', 'Show help (also: ag-plugin <command> --help)'],
       ['-v, --version', 'Print the version'],
-      ['    --json', 'Machine-readable output (list, search, info, install, ...)']
+      ['    --json', 'Machine-readable output (every command, --help and --version)']
     ]),
     '',
     bold('Scopes:'),
@@ -305,6 +310,7 @@ function formatGlobalHelp({ c, version } = {}) {
       ['project (default)', './.antigravity/plugins of the current directory'],
       ['user (-g)', '~/.antigravity/plugins, available in every project']
     ]),
+    dim('  In your home directory both are the same folder: use -g there.'),
     '',
     bold('Exit codes:'),
     '  0 ok, 1 operation failed, 2 usage error',

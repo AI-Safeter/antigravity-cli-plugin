@@ -123,6 +123,32 @@ describe('getRegistry', () => {
     }
   });
 
+  it('sanitizes upstream text in the default (console) loggers', async () => {
+    writeUserRegistry({ schemaVersion: 1, plugins: [] });
+    const evil = 'id \u001b]52;c;Zm9v\u0007\u001b[2Jx';
+    const deps = fakeUpdateRegistry({ failAutoSync: true });
+    const inner = deps.generateRegistry;
+    deps.generateRegistry = async (opts) => {
+      opts.log(`Warning: duplicate skill id '${evil}'`);
+      if (opts.autoSync) throw new Error(`git failed for ${evil}`);
+      return inner(opts);
+    };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await getRegistry({ deps });
+      const printed = [...warn.mock.calls, ...log.mock.calls].map(args => args.join(' ')).join('\n');
+      expect(log.mock.calls.map(a => a[0])).toContain("Warning: duplicate skill id 'id x'");
+      expect(printed).toMatch(/Could not refresh remote sources \(git failed for id x\)/);
+      expect(printed).not.toContain('\u001b]');
+      expect(printed).not.toContain('\u001b[2J');
+      expect(printed).not.toContain('\u0007');
+    } finally {
+      warn.mockRestore();
+      log.mockRestore();
+    }
+  });
+
   it('defaults to scripts/update-registry when no deps are injected', async () => {
     const { REGISTRY_SCHEMA_VERSION } = require('../../scripts/update-registry');
     writeUserRegistry({ schemaVersion: REGISTRY_SCHEMA_VERSION, plugins: USER_PLUGINS });

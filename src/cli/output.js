@@ -6,10 +6,21 @@
 //   - human: results on stdout, warnings/progress/errors on stderr.
 //   - NO_COLOR (non-empty) or a non-TTY stream disables colors for it;
 //     FORCE_COLOR re-enables them. Spinners only when stdout and stderr are TTYs.
+//   - Everything written through print/warn/info/error/spinner passes one
+//     sanitizer (src/cli/sanitize.js) that removes every escape sequence and
+//     control character, so untrusted text can never drive the terminal, even
+//     where a command forgot to sanitize a field.
+//
+// Colors therefore cannot be raw ANSI codes inside the line (the sanitizer
+// would strip them). `out.c` / `out.ce` emit per-process random markers
+// instead; they survive sanitizing and are turned into SGR codes afterwards.
+// Untrusted text cannot forge a marker because it cannot know the nonce.
 
-const chalk = require('chalk');
+const crypto = require('crypto');
 const os = require('os');
 const path = require('path');
+const chalk = require('chalk');
+const { sanitizeText, sanitizeLine } = require('./sanitize');
 
 function noColorRequested(env) {
   return Boolean(env && env.NO_COLOR);
@@ -25,15 +36,15 @@ function colorLevelFor(stream, env) {
   return stream && stream.isTTY ? (chalk.level || 1) : 0;
 }
 
-// Upstream skill text is untrusted: drop control characters (incl. ESC, so no
-// terminal escape sequences) but keep newlines and tabs.
+// Upstream text is untrusted: remove escape sequences and control characters
+// (newlines and tabs are kept).
 function sanitize(text) {
-  if (text === null || text === undefined) return '';
-  return String(text).replace(/[\x00-\x08\x0B-\x1F\x7F-\x9F]/g, '');
+  return sanitizeText(text);
 }
 
+// sanitize + collapse whitespace: safe on a single row.
 function oneLine(text) {
-  return sanitize(text).replace(/\s+/g, ' ').trim();
+  return sanitizeLine(text);
 }
 
 function truncate(text, width) {
@@ -48,6 +59,62 @@ function tildify(p) {
     : p;
 }
 
+// ---------------------------------------------------------------------------
+// Colors as sanitizer-proof markers
+
+const MARK_NONCE = crypto.randomBytes(9).toString('hex');
+const MARK_RE = new RegExp(`\\{${MARK_NONCE}:(\\d+)\\}`, 'g');
+const mark = code => `{${MARK_NONCE}:${code}}`;
+
+// [open, close] SGR codes, the subset of chalk's styles the CLI uses.
+const STYLES = {
+  bold: [1, 22],
+  dim: [2, 22],
+  italic: [3, 23],
+  underline: [4, 24],
+  red: [31, 39],
+  green: [32, 39],
+  yellow: [33, 39],
+  blue: [34, 39],
+  magenta: [35, 39],
+  cyan: [36, 39],
+  white: [37, 39],
+  gray: [90, 39],
+  grey: [90, 39]
+};
+
+// Chainable like chalk (c.bold.cyan('x')); level 0 returns the text as is.
+function createStyler(level) {
+  const enabled = level > 0;
+  const build = (stack) => {
+    const style = (...args) => {
+      let text = args.join(' ');
+      if (!enabled || text === '') return text;
+      for (let i = stack.length - 1; i >= 0; i--) {
+        const [open, close] = STYLES[stack[i]];
+        // Re-open after a nested style that closes with the same code
+        // (e.g. bold inside dim), as chalk does.
+        text = text.split(mark(close)).join(mark(close) + mark(open));
+        text = `${mark(open)}${text}${mark(close)}`;
+      }
+      return text;
+    };
+    for (const name of Object.keys(STYLES)) {
+      Object.defineProperty(style, name, { get: () => build([...stack, name]) });
+    }
+    style.level = level;
+    return style;
+  };
+  return build([]);
+}
+
+// Sanitize, then turn color markers into SGR codes (or drop them when the
+// target stream has colors disabled).
+function renderSafe(text, colors, { singleLine = false } = {}) {
+  const clean = singleLine ? sanitizeLine(text) : sanitizeText(text);
+  return clean.replace(MARK_RE, (_, code) => (colors ? `\x1b[${code}m` : ''));
+}
+
 const FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 function createSpinner(stream, c, enabled) {
@@ -55,7 +122,8 @@ function createSpinner(stream, c, enabled) {
   let text = '';
   let frame = 0;
   const draw = () => {
-    stream.write(`\r\x1b[2K${c.magenta(FRAMES[frame = (frame + 1) % FRAMES.length])} ${text}`);
+    const line = renderSafe(`${c.magenta(FRAMES[frame = (frame + 1) % FRAMES.length])} ${text}`, c.level > 0, { singleLine: true });
+    stream.write(`\r\x1b[2K${line}`);
   };
   return {
     start(msg) {
@@ -79,9 +147,13 @@ function createSpinner(stream, c, enabled) {
 }
 
 function createOutput({ json = false, stdout = process.stdout, stderr = process.stderr, env = process.env } = {}) {
-  const c = new chalk.Instance({ level: json ? 0 : colorLevelFor(stdout, env) });
-  const ce = new chalk.Instance({ level: json ? 0 : colorLevelFor(stderr, env) });
+  const outLevel = json ? 0 : colorLevelFor(stdout, env);
+  const errLevel = json ? 0 : colorLevelFor(stderr, env);
+  const c = createStyler(outLevel);
+  const ce = createStyler(errLevel);
   const interactive = !json && Boolean(stdout.isTTY) && Boolean(stderr.isTTY);
+  const toStdout = text => renderSafe(text, outLevel > 0);
+  const toStderr = text => renderSafe(text, errLevel > 0);
 
   return {
     json,
@@ -90,19 +162,20 @@ function createOutput({ json = false, stdout = process.stdout, stderr = process.
     interactive,
     columns: stdout.isTTY && stdout.columns ? stdout.columns : 0,
     print(line = '') {
-      stdout.write(`${line}\n`);
+      stdout.write(`${toStdout(line)}\n`);
     },
     // Human-mode diagnostics; never reach stdout, silent in JSON mode.
     warn(msg) {
-      if (!json) stderr.write(`${ce.yellow(msg)}\n`);
+      if (!json) stderr.write(`${toStderr(ce.yellow(msg))}\n`);
     },
     info(msg) {
-      if (!json) stderr.write(`${ce.dim(msg)}\n`);
+      if (!json) stderr.write(`${toStderr(ce.dim(msg))}\n`);
     },
     error(msg, hint) {
-      stderr.write(`${ce.red.bold('error:')} ${msg}\n`);
-      if (hint) stderr.write(`${hint}\n`);
+      stderr.write(`${toStderr(`${ce.red.bold('error:')} ${msg}`)}\n`);
+      if (hint) stderr.write(`${toStderr(hint)}\n`);
     },
+    // JSON.stringify escapes control characters; emitted as is.
     emitJson(data) {
       stdout.write(`${JSON.stringify(data, null, 2)}\n`);
     },
@@ -114,6 +187,8 @@ function createOutput({ json = false, stdout = process.stdout, stderr = process.
 
 module.exports = {
   createOutput,
+  createStyler,
+  renderSafe,
   noColorRequested,
   sanitize,
   oneLine,

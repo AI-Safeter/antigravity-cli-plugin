@@ -24,7 +24,11 @@ const DEFAULT_LOADERS = {
   syncSources: () => require('../core/sources').syncSources,
   generateRegistry: () => require('../../scripts/update-registry').generateRegistry,
   readSkillBody: () => require('../core/skill-content').readSkillBody,
+  createSearcher: () => require('../core/search').createSearcher,
   userRegistryPath: () => require('../core/paths').USER_REGISTRY_PATH,
+  // True when project scope would write into the user scope's folders (e.g.
+  // running from the home directory). Everything is user scope then.
+  scopesCollide: () => require('../core/paths').SCOPES_COLLIDE,
   pluginDirs: () => {
     const paths = require('../core/paths');
     return { user: paths.GLOBAL_PLUGIN_DIR, project: paths.LOCAL_PLUGIN_DIR };
@@ -60,6 +64,53 @@ const SCOPES = ['user', 'project'];
 
 // ---------------------------------------------------------------------------
 // Shared helpers
+
+// getInstalledPlugins() result with both lists present. When the scopes
+// collide the project list is the user list read through another path, so it
+// is dropped: everything installed there is user scope.
+function normalizeInstalled(state, scopesCollide) {
+  const s = state || {};
+  const global = Array.isArray(s.global) ? s.global.slice() : [];
+  const local = scopesCollide || !Array.isArray(s.local) ? [] : s.local.slice();
+  return { all: [...new Set([...global, ...local])], global, local };
+}
+
+async function loadInstalled(deps) {
+  return normalizeInstalled(await deps.getInstalledPlugins(), Boolean(deps.scopesCollide));
+}
+
+// Plugin ids name a single folder inside a scope's plugin directory. Anything
+// that could address another folder is a usage error, never a path.
+function isValidPluginId(id) {
+  return typeof id === 'string' && id.trim() !== '' && id !== '.' && id !== '..' && !/[\\/]/.test(id);
+}
+
+function assertValidIds(ids, command) {
+  const invalid = ids.filter(id => !isValidPluginId(id));
+  if (invalid.length === 0) return;
+  throw new UsageError(
+    `Invalid plugin id${invalid.length > 1 ? 's' : ''}: ${invalid.map(id => `'${oneLine(id)}'`).join(', ')}.`,
+    {
+      command,
+      details: { invalid },
+      hint: "Plugin ids are single names without '/' or '\\' (see 'ag-plugin list --installed')."
+    }
+  );
+}
+
+function scopesCollideError(command) {
+  const fix = command === 'install'
+    ? 'Use -g to install into user scope'
+    : 'Use -g (or no scope flag) to uninstall from user scope';
+  return new UsageError(
+    'You are in your home directory, so project scope would be your user scope.',
+    {
+      command,
+      details: { reason: 'scopes-collide' },
+      hint: `${fix}, or run 'ag-plugin ${command}' from a project directory.`
+    }
+  );
+}
 
 function scopeIndex(installed) {
   const map = new Map();
@@ -130,13 +181,14 @@ function didYouMean(suggestions) {
 function renderPluginList(out, items) {
   const { c } = out;
   if (items.length === 0) return;
-  const idWidth = Math.min(44, Math.max(...items.map(p => p.id.length)));
-  for (const p of items) {
+  const rows = items.map(p => ({ p, id: oneLine(p.id) }));
+  const idWidth = Math.min(44, Math.max(...rows.map(r => r.id.length)));
+  for (const { p, id } of rows) {
     const mark = p.installed ? c.green('●') : ' ';
     const scopes = p.installed ? ` [${formatScopes(p.scopes)}]` : '';
-    const fixed = 2 + Math.max(idWidth, p.id.length) + 2 + scopes.length;
+    const fixed = 2 + Math.max(idWidth, id.length) + 2 + scopes.length;
     const desc = truncate(oneLine(p.description || ''), out.columns ? out.columns - fixed : 0);
-    out.print(`${mark} ${c.cyan(sanitize(p.id).padEnd(idWidth))}  ${c.dim(desc)}${c.green(scopes)}`.trimEnd());
+    out.print(`${mark} ${c.cyan(id.padEnd(idWidth))}  ${c.dim(desc)}${c.green(scopes)}`.trimEnd());
   }
 }
 
@@ -177,13 +229,13 @@ async function syncAndRebuild(deps, { sources, concurrency, onProgress } = {}) {
 // Reinstall every installed plugin that the registry knows about, into each
 // scope it is installed in. Plugins missing from the registry are skipped.
 async function updateInstalledPlugins(deps, { registry, installed } = {}) {
-  const state = installed || await deps.getInstalledPlugins();
+  const state = normalizeInstalled(installed || await deps.getInstalledPlugins(), Boolean(deps.scopesCollide));
   const known = new Set(registry.map(p => p.id));
   const updated = [];
   const failed = [];
   const skipped = [];
 
-  const byScope = { user: (state && state.global) || [], project: (state && state.local) || [] };
+  const byScope = { user: state.global, project: state.local };
   for (const scope of SCOPES) {
     const ids = [];
     for (const id of byScope[scope]) {
@@ -207,37 +259,39 @@ async function updateInstalledPlugins(deps, { registry, installed } = {}) {
 
 function syncProgressMessage(event) {
   const verb = event.status === 'start' ? 'Syncing' : event.status === 'fail' ? 'Failed' : 'Synced';
-  return `[${event.completed}/${event.total}] ${verb} ${event.name || event.id}`;
+  return `[${event.completed}/${event.total}] ${verb} ${oneLine(event.name || event.id)}`;
 }
 
-const SEARCH_KEYS = [
-  { name: 'name', weight: 3 },
-  { name: 'id', weight: 2 },
-  { name: 'description', weight: 1 }
-];
-
-// Fuzzy search: every whitespace-separated term must match name, id or
-// description (so "git worktree" does not drown in partial matches).
-function searchRegistry(registry, query, limit) {
-  const Fuse = require('fuse.js');
-  const terms = String(query).split(/\s+/).filter(Boolean);
-  if (terms.length === 0) return [];
-  const fuse = new Fuse(registry, {
-    keys: SEARCH_KEYS,
-    threshold: 0.3,
-    ignoreLocation: true,
-    includeScore: true
-  });
-  const expression = { $and: terms.map(term => ({ $or: SEARCH_KEYS.map(k => ({ [k.name]: term })) })) };
-  return fuse.search(expression, { limit });
+// Same ranking as the dashboard's search screen (src/core/search.js), with
+// the same category labels. A blank query matches nothing here.
+function searchPlugins(deps, registry, query, limit) {
+  if (String(query || '').trim() === '') return [];
+  let categoryLabels;
+  try {
+    categoryLabels = new Map((deps.loadCategoriesMeta() || []).map(m => [m.id, m.label || m.id]));
+  } catch (err) {
+    categoryLabels = new Map();
+  }
+  const results = deps.createSearcher(registry.filter(p => p && p.id), { categoryLabels }).search(query);
+  return limit ? results.slice(0, limit) : results;
 }
 
 // ---------------------------------------------------------------------------
 // Commands
 
+// Ids of configured sources (sources.json), or [] when they cannot be read.
+async function configuredSourceIds(deps) {
+  try {
+    const list = await deps.loadSources();
+    return Array.isArray(list) ? list.map(s => s && s.id).filter(id => typeof id === 'string') : [];
+  } catch (err) {
+    return [];
+  }
+}
+
 async function list(opts, { out, deps }) {
   const registry = await loadRegistry(deps, out);
-  const installed = await deps.getInstalledPlugins();
+  const installed = await loadInstalled(deps);
   const scopesOf = scopeIndex(installed);
 
   let plugins = registry;
@@ -255,10 +309,15 @@ async function list(opts, { out, deps }) {
     plugins = plugins.filter(p => (p.category || 'uncategorized') === opts.category);
   }
   if (opts.source) {
+    // A configured source without registry entries (disabled, never synced,
+    // empty) is valid and simply lists nothing.
     const known = new Set(registry.map(p => p.source || 'local'));
     if (!known.has(opts.source)) {
+      (await configuredSourceIds(deps)).forEach(id => known.add(id));
+    }
+    if (!known.has(opts.source)) {
       const suggestions = closest(opts.source, [...known]);
-      throw new UsageError(`Unknown source '${opts.source}' (no plugins in the registry come from it).`, {
+      throw new UsageError(`Unknown source '${opts.source}': it is not configured and no plugins in the registry come from it.`, {
         command: 'list',
         details: { suggestions },
         hint: didYouMean(suggestions) || "Run 'ag-plugin sources' to see configured sources."
@@ -285,7 +344,13 @@ async function list(opts, { out, deps }) {
     data: { count: items.length, plugins: items },
     render(o) {
       if (items.length === 0) {
-        o.print(opts.installed ? 'No plugins installed.' : 'No plugins match.');
+        let message = 'No plugins match.';
+        if (opts.installed) {
+          message = scopesOf.ids().length > 0
+            ? 'No installed plugins match these filters.'
+            : 'No plugins installed.';
+        }
+        o.print(message);
         return;
       }
       renderPluginList(o, items);
@@ -299,25 +364,23 @@ async function list(opts, { out, deps }) {
 
 async function search(opts, { out, deps }) {
   const registry = await loadRegistry(deps, out);
-  const installed = await deps.getInstalledPlugins();
+  const installed = await loadInstalled(deps);
   const scopesOf = scopeIndex(installed);
 
-  const results = searchRegistry(registry, opts.query, opts.limit).map(r => ({
-    ...summarize(r.item, scopesOf(r.item.id)),
-    score: Math.round((r.score || 0) * 1000) / 1000
-  }));
+  const results = searchPlugins(deps, registry, opts.query, opts.limit)
+    .map(p => summarize(p, scopesOf(p.id)));
 
   return {
     exitCode: EXIT_OK,
     data: { query: opts.query, count: results.length, results },
     render(o) {
       if (results.length === 0) {
-        o.print(`No plugins match "${sanitize(opts.query)}".`);
+        o.print(`No plugins match "${oneLine(opts.query)}".`);
         return;
       }
       renderPluginList(o, results);
       o.print();
-      o.print(o.c.dim(`${results.length} result${results.length === 1 ? '' : 's'} for "${sanitize(opts.query)}"` +
+      o.print(o.c.dim(`${results.length} result${results.length === 1 ? '' : 's'} for "${oneLine(opts.query)}"` +
         (results.length === opts.limit ? ` (limited to ${opts.limit}; use --limit to see more)` : '')));
     }
   };
@@ -327,10 +390,10 @@ function unknownIdError(ids, registry) {
   const unknown = ids.map(id => ({ id, suggestions: suggestPluginIds(id, registry) }));
   const lines = unknown.map(u => {
     const hint = didYouMean(u.suggestions);
-    return `  ${u.id}${hint ? ` - ${hint}` : ''}`;
+    return `  ${oneLine(u.id)}${hint ? ` - ${hint}` : ''}`;
   });
   return new CliError(
-    `Unknown plugin id${ids.length > 1 ? 's' : ''}: ${ids.join(', ')}`,
+    `Unknown plugin id${ids.length > 1 ? 's' : ''}: ${ids.map(oneLine).join(', ')}`,
     {
       exitCode: EXIT_FAILURE,
       details: { unknown },
@@ -344,7 +407,7 @@ async function info(opts, { out, deps }) {
   const plugin = registry.find(p => p.id === opts.id);
   if (!plugin) throw unknownIdError([opts.id], registry);
 
-  const installed = await deps.getInstalledPlugins();
+  const installed = await loadInstalled(deps);
   const scopes = scopeIndex(installed)(plugin.id);
   let body = null;
   try {
@@ -368,13 +431,15 @@ async function info(opts, { out, deps }) {
     render(o) {
       const { c } = o;
       const row = (label, value) => o.print(`${c.bold(label.padEnd(12))}${value}`);
-      o.print(c.bold.cyan(sanitize(plugin.name || plugin.id)));
+      o.print(c.bold.cyan(oneLine(plugin.name || plugin.id)));
       o.print(oneLine(plugin.description || ''));
       o.print();
-      row('id', sanitize(plugin.id));
-      row('category', categoryLabel ? `${sanitize(categoryLabel)} (${plugin.category})` : sanitize(plugin.category || 'uncategorized'));
-      row('source', sanitize(plugin.source || 'local'));
-      if (plugin.repository) row('repository', sanitize(plugin.repository));
+      row('id', oneLine(plugin.id));
+      row('category', categoryLabel
+        ? `${oneLine(categoryLabel)} (${oneLine(plugin.category)})`
+        : oneLine(plugin.category || 'uncategorized'));
+      row('source', oneLine(plugin.source || 'local'));
+      if (plugin.repository) row('repository', oneLine(plugin.repository));
       row('installed', scopes.length ? c.green(formatScopes(scopes)) : c.dim('no'));
       o.print();
       if (body) {
@@ -388,6 +453,8 @@ async function info(opts, { out, deps }) {
 }
 
 async function install(opts, { out, deps }) {
+  assertValidIds(opts.ids, 'install');
+  if (opts.scope === 'project' && deps.scopesCollide) throw scopesCollideError('install');
   const registry = await loadRegistry(deps, out);
   const known = new Set(registry.map(p => p.id));
   const unknown = opts.ids.filter(id => !known.has(id));
@@ -410,33 +477,37 @@ async function install(opts, { out, deps }) {
     render(o) {
       const where = `${opts.scope} scope${directory ? ` (${tildify(directory)})` : ''}`;
       if (installedIds.length) {
-        o.print(`${o.c.green('✔')} Installed ${installedIds.length} plugin${installedIds.length === 1 ? '' : 's'} into ${where}: ${installedIds.join(', ')}`);
+        o.print(`${o.c.green('✔')} Installed ${installedIds.length} plugin${installedIds.length === 1 ? '' : 's'} into ${where}: ${installedIds.map(oneLine).join(', ')}`);
       }
       for (const f of failed) {
-        o.print(`${o.c.red('✖')} ${sanitize(f.error || `${f.id}: install failed`)}`);
+        o.print(`${o.c.red('✖')} ${oneLine(f.error || `${f.id}: install failed`)}`);
       }
     }
   };
 }
 
 async function uninstall(opts, { deps }) {
-  const installed = await deps.getInstalledPlugins();
+  assertValidIds(opts.ids, 'uninstall');
+  if (opts.scopes && opts.scopes.includes('project') && deps.scopesCollide) {
+    throw scopesCollideError('uninstall');
+  }
+  const installed = await loadInstalled(deps);
   const scopesOf = scopeIndex(installed);
   const removed = [];
   const failed = [];
   const notInstalled = [];
 
   for (const id of opts.ids) {
+    // Only scopes where ag-plugin lists the id as installed: a folder of the
+    // same name that ag-plugin did not install is never touched.
     const current = scopesOf(id);
-    // No scope flag: every scope it is installed in; if it is installed
-    // nowhere, still sweep both scopes to clean up a stale runtime mirror.
-    const targets = opts.scopes || (current.length ? current : SCOPES);
+    const targets = opts.scopes ? opts.scopes.filter(scope => current.includes(scope)) : current;
     let removedHere = false;
     let failedHere = false;
     for (const scope of targets) {
       try {
         const res = await deps.uninstallPlugin(id, scope);
-        if (res === true || (res !== false && current.includes(scope))) {
+        if (res !== false) {
           removed.push({ id, scope });
           removedHere = true;
         }
@@ -456,22 +527,22 @@ async function uninstall(opts, { deps }) {
       const byId = new Map();
       removed.forEach(r => byId.set(r.id, [...(byId.get(r.id) || []), r.scope]));
       for (const [id, scopes] of byId) {
-        o.print(`${o.c.green('✔')} Removed ${id} (${formatScopes(scopes)})`);
+        o.print(`${o.c.green('✔')} Removed ${oneLine(id)} (${formatScopes(scopes)})`);
       }
       for (const id of notInstalled) {
         const elsewhere = scopesOf(id);
         let msg = opts.scopes
-          ? `${id} is not installed in ${opts.scopes[0]} scope`
-          : `${id} is not installed`;
+          ? `${oneLine(id)} is not installed in ${opts.scopes[0]} scope`
+          : `${oneLine(id)} is not installed`;
         if (elsewhere.length) msg += ` (installed in: ${formatScopes(elsewhere)})`;
         else {
-          const hint = didYouMean(closest(id, installedIds));
+          const hint = didYouMean(closest(id, installedIds).map(oneLine));
           if (hint) msg += `. ${hint}`;
         }
         o.warn(`! ${msg}`);
       }
       for (const f of failed) {
-        o.print(`${o.c.red('✖')} ${f.id} (${f.scope}): ${sanitize(f.error)}`);
+        o.print(`${o.c.red('✖')} ${oneLine(f.id)} (${f.scope}): ${oneLine(f.error)}`);
       }
     }
   };
@@ -486,8 +557,8 @@ function syncData(res) {
 }
 
 function renderSync(o, res) {
-  for (const id of res.synced) o.print(`${o.c.green('✔')} ${id}`);
-  for (const f of res.failed) o.print(`${o.c.red('✖')} ${f.name || f.id}: ${sanitize(oneLine(f.error))}`);
+  for (const id of res.synced) o.print(`${o.c.green('✔')} ${oneLine(id)}`);
+  for (const f of res.failed) o.print(`${o.c.red('✖')} ${oneLine(f.name || f.id)}: ${oneLine(f.error)}`);
   const count = res.plugins ? `${res.plugins.length} plugins` : 'registry';
   o.print(`Rebuilt ${count} in ${tildify(res.registryPath)} (${res.synced.length} synced, ${res.failed.length} failed).`);
 }
@@ -551,14 +622,14 @@ async function update(opts, { out, deps }) {
         return;
       }
       for (const scope of SCOPES) {
-        const ids = res.updated.filter(u => u.scope === scope).map(u => u.id);
+        const ids = res.updated.filter(u => u.scope === scope).map(u => oneLine(u.id));
         if (ids.length) o.print(`${o.c.green('✔')} Updated ${ids.length} in ${scope} scope: ${ids.join(', ')}`);
       }
       for (const f of res.failed) {
-        o.print(`${o.c.red('✖')} ${f.id || '?'} (${f.scope}): ${sanitize(f.error || 'update failed')}`);
+        o.print(`${o.c.red('✖')} ${oneLine(f.id || '?')} (${f.scope}): ${oneLine(f.error || 'update failed')}`);
       }
       if (res.skipped.length) {
-        o.warn(`! Skipped (not in registry): ${res.skipped.map(s => `${s.id} (${s.scope})`).join(', ')}`);
+        o.warn(`! Skipped (not in registry): ${res.skipped.map(s => `${oneLine(s.id)} (${s.scope})`).join(', ')}`);
       }
     }
   };
@@ -582,10 +653,11 @@ async function categories(opts, { out, deps }) {
     exitCode: EXIT_OK,
     data: { categories: items },
     render(o) {
-      const idWidth = Math.max(...items.map(i => i.id.length), 2);
-      const countWidth = Math.max(...items.map(i => String(i.count).length), 1);
-      for (const i of items) {
-        o.print(`${o.c.cyan(i.id.padEnd(idWidth))}  ${String(i.count).padStart(countWidth)}  ${o.c.dim(sanitize(i.label))}`);
+      const rows = items.map(i => ({ id: oneLine(i.id), label: oneLine(i.label), count: String(i.count) }));
+      const idWidth = Math.max(...rows.map(r => r.id.length), 2);
+      const countWidth = Math.max(...rows.map(r => r.count.length), 1);
+      for (const r of rows) {
+        o.print(`${o.c.cyan(r.id.padEnd(idWidth))}  ${r.count.padStart(countWidth)}  ${o.c.dim(r.label)}`);
       }
     }
   };
@@ -605,11 +677,12 @@ async function sources(opts, { deps }) {
     exitCode: EXIT_OK,
     data: { sources: items },
     render(o) {
-      const idWidth = Math.max(...items.map(i => i.id.length), 2);
-      for (const s of items) {
+      const rows = items.map(s => ({ ...s, id: oneLine(s.id) }));
+      const idWidth = Math.max(...rows.map(r => r.id.length), 2);
+      for (const s of rows) {
         const mark = s.enabled ? o.c.green('●') : o.c.gray('○');
-        const url = s.url === 'local' ? '(bundled plugins/)' : sanitize(s.url || '');
-        o.print(`${mark} ${o.c.cyan(sanitize(s.id).padEnd(idWidth))}  ${sanitize(s.name)} ${o.c.dim(url)}${s.builtin ? '' : o.c.yellow(' [custom]')}`);
+        const url = s.url === 'local' ? '(bundled plugins/)' : oneLine(s.url || '');
+        o.print(`${mark} ${o.c.cyan(s.id.padEnd(idWidth))}  ${oneLine(s.name)} ${o.c.dim(url)}${s.builtin ? '' : o.c.yellow(' [custom]')}`);
       }
       const enabled = items.filter(s => s.enabled).length;
       o.print();
@@ -633,8 +706,10 @@ function createCommands(overrides = {}) {
 module.exports = {
   createCommands,
   resolveDeps,
+  normalizeInstalled,
   normalizeInstallResult,
-  searchRegistry,
+  isValidPluginId,
+  searchPlugins,
   syncAndRebuild,
   syncProgressMessage,
   updateInstalledPlugins,

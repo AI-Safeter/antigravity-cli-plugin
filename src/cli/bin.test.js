@@ -18,9 +18,9 @@ const PKG = require('../../package.json');
 const SHIPPED = require('../../registry.json');
 const ANSI = /\u001b\[/;
 
-function runBin(args, { env = {} } = {}) {
+function runBin(args, { env = {}, cwd = workDir } = {}) {
   const res = spawnSync(process.execPath, [BIN, ...args], {
-    cwd: workDir,
+    cwd,
     encoding: 'utf8',
     stdio: ['pipe', 'pipe', 'pipe'],
     timeout: 30000,
@@ -54,6 +54,37 @@ describe('ag-plugin binary (smoke)', () => {
   it('-v/--version print the package version', () => {
     expect(runBin(['--version']).out.trim()).toBe(PKG.version);
     expect(runBin(['-v']).out.trim()).toBe(PKG.version);
+  });
+
+  it('--version/--help honor --json', () => {
+    const version = runBin(['--version', '--json']);
+    expect(version.code).toBe(0);
+    expect(JSON.parse(version.out)).toEqual({ version: PKG.version });
+    const help = runBin(['install', '--help', '--json']);
+    expect(help.code).toBe(0);
+    const doc = JSON.parse(help.out);
+    expect(doc.command).toBe('install');
+    expect(doc.usage).toContain('Usage: ag-plugin install');
+    expect(JSON.parse(runBin(['--help', '--json']).out).command).toBeNull();
+  });
+
+  it('list --source accepts a configured source without registry entries', () => {
+    const { code, out } = runBin(['list', '--source', 'antigravity-awesome-skills', '--json']);
+    expect(code).toBe(0);
+    expect(JSON.parse(out)).toEqual({ count: 0, plugins: [] });
+    expect(runBin(['list', '--source', 'no-such-source']).code).toBe(2);
+  });
+
+  it('search ranks exactly like the search screen (src/core/search.js)', () => {
+    const { createSearcher } = require('../core/search');
+    const searcher = createSearcher(SHIPPED.plugins);
+    for (const query of ['react hooks', 'angular', 'pdf']) {
+      const { code, out } = runBin(['search', ...query.split(' '), '--limit', '5', '--json']);
+      expect(code).toBe(0);
+      const doc = JSON.parse(out);
+      expect(doc.query).toBe(query);
+      expect(doc.results.map(r => r.id)).toEqual(searcher.search(query).slice(0, 5).map(p => p.id));
+    }
   });
 
   it('list --json prints the shipped registry as one JSON document', () => {
@@ -108,6 +139,76 @@ describe('ag-plugin binary (smoke)', () => {
     expect(fs.readdirSync(agHome)).toEqual([]);
     expect(fs.readdirSync(fakeHome)).toEqual([]);
     expect(fs.readdirSync(workDir)).toEqual([]);
+  });
+});
+
+describe('ag-plugin binary: scopes and uninstall safety', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-bin-scopes-'));
+  afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
+  const exists = (p) => fs.existsSync(p);
+
+  it('uninstall never touches folders ag-plugin did not install', () => {
+    const home = path.join(root, 'u-home');
+    const project = path.join(root, 'u-project');
+    const own = path.join(project, '.agents', 'skills', 'team-skill', 'references', 'notes.md');
+    fs.mkdirSync(path.dirname(own), { recursive: true });
+    fs.writeFileSync(own, 'mine');
+    fs.mkdirSync(home, { recursive: true });
+    const env = { HOME: home, AG_PLUGIN_HOME: path.join(home, '.antigravity'), AG_PLUGIN_SKILLS_DIR: path.join(home, 'skills') };
+
+    const nested = runBin(['uninstall', 'team-skill/references', '--json'], { cwd: project, env });
+    expect(nested.code).toBe(2);
+    expect(JSON.parse(nested.out).invalid).toEqual(['team-skill/references']);
+    expect(runBin(['uninstall', '..'], { cwd: project, env }).code).toBe(2);
+
+    // Only the runtime folder exists, not ag-plugin's canonical plugin folder.
+    const plain = runBin(['uninstall', 'team-skill', '--json'], { cwd: project, env });
+    expect(plain.code).toBe(0);
+    expect(JSON.parse(plain.out)).toEqual({ removed: [], notInstalled: ['team-skill'], failed: [] });
+    expect(runBin(['uninstall', 'team-skill', '-p'], { cwd: project, env }).code).toBe(0);
+    expect(fs.readFileSync(own, 'utf8')).toBe('mine');
+  });
+
+  it('in the home directory project scope is refused and everything is user scope', () => {
+    const home = path.join(root, 'c-home');
+    fs.mkdirSync(home, { recursive: true });
+    const env = {
+      HOME: home,
+      USERPROFILE: home,
+      AG_PLUGIN_HOME: path.join(home, '.antigravity'),
+      AG_PLUGIN_SKILLS_DIR: path.join(home, '.agents', 'skills')
+    };
+    const run = (args) => runBin(args, { cwd: home, env });
+    const pluginDir = path.join(home, '.antigravity', 'plugins', 'angular');
+    const mirrorDir = path.join(home, '.agents', 'skills', 'angular');
+
+    for (const args of [['install', 'angular'], ['install', '-p', 'angular']]) {
+      const res = run(args);
+      expect(res.code).toBe(2);
+      expect(res.err).toMatch(/home directory, so project scope would be your user scope/);
+      expect(res.err).toMatch(/Use -g/);
+    }
+    expect(exists(pluginDir)).toBe(false);
+
+    const installed = run(['install', '-g', 'angular', '--json']);
+    expect(installed.code).toBe(0);
+    expect(JSON.parse(installed.out)).toMatchObject({ scope: 'user', installed: ['angular'] });
+    expect(exists(pluginDir) && exists(mirrorDir)).toBe(true);
+
+    const listed = JSON.parse(run(['list', '--installed', '--json']).out);
+    expect(listed.plugins.map(p => [p.id, p.scopes])).toEqual([['angular', ['user']]]);
+
+    const updated = JSON.parse(run(['update', '--json']).out);
+    expect(updated).toEqual({ updated: [{ id: 'angular', scope: 'user' }], failed: [], skipped: [] });
+
+    const projectOnly = run(['uninstall', '-p', 'angular']);
+    expect(projectOnly.code).toBe(2);
+    expect(exists(pluginDir)).toBe(true);
+
+    const removed = run(['uninstall', 'angular', '--json']);
+    expect(removed.code).toBe(0);
+    expect(JSON.parse(removed.out).removed).toEqual([{ id: 'angular', scope: 'user' }]);
+    expect(exists(pluginDir) || exists(mirrorDir)).toBe(false);
   });
 });
 

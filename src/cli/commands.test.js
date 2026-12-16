@@ -99,6 +99,7 @@ function makeFakes({ registry = REGISTRY, installed = {}, overrides = {} } = {})
     },
     readSkillBody: (plugin) => (plugin.id === 'alpha' ? '# Alpha\n\nUse it \u001b[31mwell\u001b[0m.' : null),
     userRegistryPath: '/tmp/ag-test/registry.json',
+    scopesCollide: false,
     pluginDirs: { user: '/tmp/ag-test/plugins', project: '/tmp/proj/.antigravity/plugins' },
     ...overrides
   };
@@ -194,7 +195,6 @@ describe('search', () => {
     expect(code).toBe(0);
     expect(json.query).toBe('git worktree');
     expect(json.results[0].id).toBe('src-a--skills--git-worktrees');
-    expect(typeof json.results[0].score).toBe('number');
     expect(json.results[0]).toHaveProperty('installed', false);
 
     const limited = await cli(['search', 'a', '--limit', '1', '--json'], fakes);
@@ -229,7 +229,8 @@ describe('info', () => {
     const { out } = await cli(['info', 'alpha'], fakes, { tty: true, env: { NO_COLOR: '1' } });
     expect(out).toMatch(/category\s+Frontend & UI \(frontend\)/);
     expect(out).toMatch(/installed\s+no/);
-    expect(out).toContain('Use it [31mwell[0m.');
+    expect(out).toContain('Use it well.');
+    expect(out).not.toContain('[31m');
     expect(out).not.toMatch(ANSI);
   });
 
@@ -592,5 +593,369 @@ describe('shared helpers', () => {
     expect(Object.keys(createCommands({}))).toEqual(
       ['list', 'search', 'info', 'install', 'uninstall', 'update', 'sync', 'categories', 'sources']
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Review fixes
+
+const ESC = '\u001b';
+const OSC52 = `${ESC}]52;c;cm0gLXJmIH4K\u0007`;
+const CONTROL = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/;
+// No colors and no spinner, so any ESC in the output is a leak.
+const PLAIN_TTY = { tty: false };
+
+describe('uninstall only touches what ag-plugin lists as installed', () => {
+  it('does not call uninstallPlugin for an id installed nowhere', async () => {
+    const fakes = makeFakes({ installed: { global: ['alpha'] } });
+    const { code, json } = await cli(['uninstall', 'team-skill', '--json'], fakes);
+    expect(code).toBe(0);
+    expect(fakes.calls.uninstall).toEqual([]);
+    expect(json).toEqual({ removed: [], notInstalled: ['team-skill'], failed: [] });
+  });
+
+  it('-g/-p restrict to that scope and report notInstalled without touching it', async () => {
+    const fakes = makeFakes({ installed: { local: ['beta'] } });
+    const g = await cli(['uninstall', 'beta', '-g', '--json'], fakes);
+    expect(g.code).toBe(0);
+    expect(g.json).toEqual({ removed: [], notInstalled: ['beta'], failed: [] });
+    expect(fakes.calls.uninstall).toEqual([]);
+
+    const p = await cli(['uninstall', 'beta', '-p', '--json'], fakes);
+    expect(p.json.removed).toEqual([{ id: 'beta', scope: 'project' }]);
+    expect(fakes.calls.uninstall).toEqual([{ id: 'beta', scope: 'project' }]);
+  });
+
+  it('counts a listed plugin whose removal found nothing as not installed', async () => {
+    const fakes = makeFakes({ installed: { global: ['alpha'] } });
+    fakes.deps.uninstallPlugin = async () => false;
+    const { json } = await cli(['uninstall', 'alpha', '--json'], fakes);
+    expect(json).toEqual({ removed: [], notInstalled: ['alpha'], failed: [] });
+  });
+
+  for (const bad of ['team-skill/references', '..', '.', '', '   ', 'a\\b', '/etc', 'x/../y']) {
+    it(`rejects the id ${JSON.stringify(bad)} as a usage error (exit 2)`, async () => {
+      const fakes = makeFakes({ installed: { global: ['team-skill'] } });
+      const { code, json } = await cli(['uninstall', 'alpha', bad, '--json'], fakes);
+      expect(code).toBe(2);
+      expect(json.error).toMatch(/Invalid plugin id/);
+      expect(json.invalid).toEqual([bad]);
+      expect(fakes.calls.uninstall).toEqual([]); // nothing removed, not even the valid id
+    });
+  }
+
+  it('install rejects path-like ids before loading the registry', async () => {
+    const fakes = makeFakes();
+    const { code, err } = await cli(['install', '../alpha'], fakes);
+    expect(code).toBe(2);
+    expect(err).toMatch(/Invalid plugin id: '\.\.\/alpha'/);
+    expect(fakes.calls.getRegistry).toEqual([]);
+    expect(fakes.calls.install).toEqual([]);
+  });
+});
+
+describe('home directory (project scope == user scope)', () => {
+  // Before the core change getInstalledPlugins lists the shared folder twice.
+  const shared = ['alpha', 'beta'];
+  const collide = (opts = {}) => {
+    const fakes = makeFakes({ installed: { global: shared, local: shared }, ...opts });
+    fakes.deps.scopesCollide = true;
+    return fakes;
+  };
+
+  it('install without -g is a usage error that explains why', async () => {
+    const fakes = collide();
+    const human = await cli(['install', 'alpha'], fakes);
+    expect(human.code).toBe(2);
+    expect(human.err).toMatch(/You are in your home directory, so project scope would be your user scope/);
+    expect(human.err).toMatch(/Use -g to install into user scope, or run 'ag-plugin install' from a project directory/);
+
+    const json = await cli(['install', 'alpha', '-p', '--json'], fakes);
+    expect(json.code).toBe(2);
+    expect(json.json).toEqual({
+      error: 'You are in your home directory, so project scope would be your user scope.',
+      reason: 'scopes-collide'
+    });
+    expect(fakes.calls.install).toEqual([]);
+  });
+
+  it('install -g still works', async () => {
+    const fakes = collide();
+    const { code, json } = await cli(['install', '-g', 'alpha', '--json'], fakes);
+    expect(code).toBe(0);
+    expect(json.scope).toBe('user');
+    expect(fakes.calls.install).toEqual([{ ids: ['alpha'], scope: 'user' }]);
+  });
+
+  it('uninstall removes from user scope only; -p is a usage error', async () => {
+    const fakes = collide();
+    const { code, json } = await cli(['uninstall', 'alpha', '--json'], fakes);
+    expect(code).toBe(0);
+    expect(json.removed).toEqual([{ id: 'alpha', scope: 'user' }]);
+    expect(fakes.calls.uninstall).toEqual([{ id: 'alpha', scope: 'user' }]);
+
+    const p = await cli(['uninstall', 'beta', '-p'], fakes);
+    expect(p.code).toBe(2);
+    expect(p.err).toMatch(/Use -g \(or no scope flag\) to uninstall from user scope/);
+    expect(fakes.calls.uninstall.length).toBe(1);
+  });
+
+  it('update reinstalls into user scope only', async () => {
+    const fakes = collide();
+    const { json } = await cli(['update', '--json'], fakes);
+    expect(fakes.calls.install).toEqual([{ ids: ['alpha', 'beta'], scope: 'user' }]);
+    expect(json.updated).toEqual([{ id: 'alpha', scope: 'user' }, { id: 'beta', scope: 'user' }]);
+  });
+
+  it('list --installed, search and info report user scope only', async () => {
+    const fakes = collide();
+    const list = await cli(['list', '--installed', '--json'], fakes);
+    expect(list.json.plugins.map(p => [p.id, p.scopes])).toEqual([['alpha', ['user']], ['beta', ['user']]]);
+    expect((await cli(['info', 'alpha', '--json'], fakes)).json.scopes).toEqual(['user']);
+    expect((await cli(['search', 'alpha', '--json'], fakes)).json.results[0].scopes).toEqual(['user']);
+  });
+
+  it('updateInstalledPlugins (shared with the dashboard) ignores the project list', async () => {
+    const fakes = collide();
+    const res = await updateInstalledPlugins(fakes.deps, {
+      registry: REGISTRY,
+      installed: { global: ['alpha'], local: ['alpha'] }
+    });
+    expect(res.updated).toEqual([{ id: 'alpha', scope: 'user' }]);
+  });
+
+  it('normalizeInstalled drops the project list only when scopes collide', () => {
+    const { normalizeInstalled } = require('./commands');
+    expect(normalizeInstalled({ global: ['a'], local: ['a', 'b'] }, false)).toEqual({ all: ['a', 'b'], global: ['a'], local: ['a', 'b'] });
+    expect(normalizeInstalled({ global: ['a'], local: ['a'] }, true)).toEqual({ all: ['a'], global: ['a'], local: [] });
+    expect(normalizeInstalled(null, false)).toEqual({ all: [], global: [], local: [] });
+  });
+});
+
+describe('--help / --version with --json', () => {
+  const pkg = require('../../package.json');
+
+  it('--version --json prints { version } in any flag order', async () => {
+    for (const argv of [['--version', '--json'], ['-v', '--json'], ['--json', '--version'], ['--json', '-v']]) {
+      const { code, json } = await cli(argv, { deps: {} });
+      expect(code).toBe(0);
+      expect(json).toEqual({ version: pkg.version });
+    }
+  });
+
+  it('--help --json prints { command, usage } as plain text', async () => {
+    const global = await cli(['--help', '--json'], { deps: {} }, { tty: true });
+    expect(global.code).toBe(0);
+    expect(global.json.command).toBeNull();
+    expect(global.json.usage).toContain('ag-plugin <command> [options]');
+    expect(global.json.usage).not.toMatch(ANSI);
+
+    for (const argv of [['help', 'install', '--json'], ['install', '--help', '--json'], ['--help', 'install', '--json'], ['--json', '--help', 'install']]) {
+      const { code, json } = await cli(argv, { deps: {} });
+      expect(code).toBe(0);
+      expect(json.command).toBe('install');
+      expect(json.usage).toContain('Usage: ag-plugin install <id...>');
+    }
+  });
+
+  it('human --help/--version are unchanged', async () => {
+    expect((await cli(['--version'], { deps: {} })).out).toBe(`${pkg.version}\n`);
+    expect((await cli(['help'], { deps: {} })).out).toContain('Commands:');
+  });
+});
+
+describe('list --source with configured sources', () => {
+  it('accepts a configured source without registry entries (empty list, exit 0)', async () => {
+    const fakes = makeFakes();
+    const { code, json } = await cli(['list', '--source', 'src-c', '--json'], fakes);
+    expect(code).toBe(0);
+    expect(json).toEqual({ count: 0, plugins: [] });
+    const human = await cli(['list', '--source', 'src-b'], fakes);
+    expect(human.code).toBe(0);
+    expect(human.out).toBe('No plugins match.\n');
+  });
+
+  it('rejects ids unknown to both the registry and sources.json, suggesting configured ones', async () => {
+    const fakes = makeFakes();
+    const { code, json } = await cli(['list', '--source', 'src-cc', '--json'], fakes);
+    expect(code).toBe(2);
+    expect(json.error).toMatch(/Unknown source 'src-cc'/);
+    expect(json.suggestions).toContain('src-c');
+  });
+
+  it('falls back to registry sources when sources.json cannot be read', async () => {
+    const fakes = makeFakes({ overrides: { loadSources: async () => { throw new Error('EACCES'); } } });
+    expect((await cli(['list', '--source', 'src-a', '--json'], fakes)).json.count).toBe(2);
+    expect((await cli(['list', '--source', 'src-c', '--json'], fakes)).code).toBe(2);
+  });
+});
+
+describe('list --installed messages', () => {
+  it('says the filters excluded everything when plugins are installed', async () => {
+    const fakes = makeFakes({ installed: { global: ['alpha'] } });
+    const { code, out } = await cli(['list', '--installed', '--category', 'backend'], fakes);
+    expect(code).toBe(0);
+    expect(out).toBe('No installed plugins match these filters.\n');
+    expect((await cli(['list', '--installed', '--source', 'src-a'], fakes)).out).toBe('No installed plugins match these filters.\n');
+  });
+
+  it('says nothing is installed when nothing is', async () => {
+    expect((await cli(['list', '--installed'], makeFakes())).out).toBe('No plugins installed.\n');
+    expect((await cli(['list', '--installed', '--category', 'backend'], makeFakes())).out).toBe('No plugins installed.\n');
+  });
+});
+
+describe('search uses the shared ranking (src/core/search.js)', () => {
+  const { createSearcher } = require('../core/search');
+  const labels = new Map([['backend', 'Backend & APIs'], ['frontend', 'Frontend & UI'], ['documents', 'Documents'], ['empty', 'Empty']]);
+
+  for (const query of ['git worktree', 'pdf', 'a', 'backend', 'frontend']) {
+    it(`returns the same ids in the same order as the search screen for "${query}"`, async () => {
+      const expected = createSearcher(REGISTRY, { categoryLabels: labels }).search(query).map(p => p.id);
+      const { json } = await cli(['search', ...query.split(' '), '--json'], makeFakes());
+      expect(json.results.map(r => r.id)).toEqual(expected.slice(0, 20));
+      expect(json.count).toBe(Math.min(expected.length, 20));
+    });
+  }
+
+  it('passes category labels and caps results with --limit', async () => {
+    const calls = [];
+    const fakes = makeFakes({
+      overrides: {
+        createSearcher: (registry, opts) => {
+          calls.push(opts);
+          return { search: () => registry };
+        }
+      }
+    });
+    const { json } = await cli(['search', 'x', '--limit', '3', '--json'], fakes);
+    expect(json).toMatchObject({ query: 'x', count: 3 });
+    expect(json.results.map(r => r.id)).toEqual(['alpha', 'beta', 'src-a--skills--pdf']);
+    expect(calls[0].categoryLabels.get('frontend')).toBe('Frontend & UI');
+  });
+
+  it('finds plugins by category label like the search screen', async () => {
+    const { json } = await cli(['search', 'Documents', '--json'], makeFakes());
+    expect(json.results.map(r => r.id)).toContain('src-a--skills--pdf');
+  });
+});
+
+describe('human output is sanitized centrally', () => {
+  const evil = (s) => `${s}${OSC52}${ESC}[2J${ESC}P1;2|x${ESC}\\\u009b31m\u0007`;
+
+  function expectClean(text) {
+    expect(text).not.toContain(ESC);
+    expect(text).not.toMatch(CONTROL);
+    expect(text).not.toContain('cm0gLXJmIH4K');
+  }
+
+  it('update: skipped and failed entries', async () => {
+    const registry = [...REGISTRY, { id: 'broken-one', name: evil('Broken'), source: 'local' }];
+    const fakes = makeFakes({ registry, installed: { global: [evil('legacy')], local: ['broken-one'] } });
+    const { code, out, err } = await cli(['update'], fakes, PLAIN_TTY);
+    expect(code).toBe(1);
+    expectClean(out);
+    expectClean(err);
+    expect(err).toMatch(/Skipped \(not in registry\): legacy/);
+    expect(out).toMatch(/✖ broken-one \(project\): Broken: boom/);
+  });
+
+  it('uninstall: did-you-mean and removed ids', async () => {
+    const fakes = makeFakes({ installed: { global: ['alpha\u0007', `beta${OSC52}`] } });
+    const { out, err } = await cli(['uninstall', 'alphx'], fakes, PLAIN_TTY);
+    expectClean(out);
+    expectClean(err);
+    expect(err).toMatch(/alphx is not installed\. Did you mean 'alpha'\?/);
+
+    const removed = await cli(['uninstall', `beta${OSC52}`], fakes, PLAIN_TTY);
+    expect(removed.code).toBe(0);
+    expectClean(removed.out);
+    expect(removed.out).toMatch(/Removed beta \(user\)/);
+  });
+
+  it('spinner messages (sync progress with upstream source names)', async () => {
+    const fakes = makeFakes({
+      overrides: {
+        loadSources: async () => [{ id: 'evil', name: `Evil${OSC52}`, url: 'https://x', enabled: true }],
+        syncSources: async (sources, opts) => {
+          opts.onProgress({ id: 'evil', name: `Evil${OSC52}`, status: 'start', completed: 0, total: 1 });
+          return { synced: ['evil'], failed: [] };
+        }
+      }
+    });
+    const { err } = await cli(['sync'], fakes, { tty: true, env: { NO_COLOR: '1' } });
+    expect(err).toContain('[0/1] Syncing Evil');
+    expectClean(err.split(`\r${ESC}[2K`).join('')); // only the spinner's own line reset remains
+  });
+
+  it('categories and info category rows', async () => {
+    const registry = [{ id: 'x', name: evil('X'), description: evil('d'), category: evil('cat'), source: evil('src') }];
+    const fakes = makeFakes({
+      registry,
+      overrides: { loadCategoriesMeta: () => [{ id: evil('cat'), label: evil('Label'), order: 1 }] }
+    });
+    const cats = await cli(['categories'], fakes, PLAIN_TTY);
+    expectClean(cats.out);
+    expect(cats.out).toMatch(/cat\s+1\s+Label/);
+    const info = await cli(['info', 'x'], fakes, PLAIN_TTY);
+    expectClean(info.out);
+    expect(info.out).toMatch(/category\s+Label \(cat\)/);
+  });
+
+  it('registry rebuild warnings passed to out.warn', async () => {
+    const fakes = makeFakes({
+      overrides: {
+        getRegistry: async ({ log }) => {
+          log(`Warning: duplicate skill id '${evil('x')}'`);
+          return REGISTRY;
+        }
+      }
+    });
+    const { err } = await cli(['list'], fakes, PLAIN_TTY);
+    expectClean(err);
+    expect(err).toMatch(/Warning: duplicate skill id 'x'/);
+  });
+
+  it('sources, sync failures and errors', async () => {
+    const fakes = makeFakes({
+      overrides: {
+        loadSources: async () => [{ id: 'evil', name: evil('Evil'), url: evil('https://x'), enabled: true }],
+        syncSources: async () => ({ synced: [], failed: [{ id: 'evil', name: evil('Evil'), error: evil('fatal') }] })
+      }
+    });
+    const src = await cli(['sources'], fakes, PLAIN_TTY);
+    expectClean(src.out);
+    expect(src.out).toMatch(/evil\s+Evil https:\/\/x \[custom\]/);
+    const sync = await cli(['sync'], fakes, PLAIN_TTY);
+    expectClean(sync.out);
+    expect(sync.out).toMatch(/✖ Evil: fatal/);
+
+    const failing = makeFakes({ overrides: { getRegistry: async () => { throw new Error(evil('Unable to load')); } } });
+    const res = await cli(['list'], failing, PLAIN_TTY);
+    expectClean(res.err);
+    expect(res.err).toMatch(/error: Unable to load/);
+  });
+
+  it('keeps colors on a TTY while stripping upstream escape sequences from the same line', async () => {
+    const chalk = require('chalk');
+    const saved = chalk.level;
+    chalk.level = 1;
+    try {
+      const registry = [{ id: 'x', name: 'X', description: `red ${ESC}[31mtext${ESC}[0m ${OSC52}`, source: 'local' }];
+      const { out } = await cli(['list'], makeFakes({ registry, installed: { global: ['x'] } }), { tty: true });
+      expect(out).toContain(`${ESC}[32m●${ESC}[39m`); // our own color
+      expect(out).toContain('red text');
+      expect(out).not.toContain(`${ESC}[31m`);
+      expect(out).not.toContain(`${ESC}]`);
+    } finally {
+      chalk.level = saved;
+    }
+  });
+
+  it('JSON mode keeps upstream text verbatim (escaped by JSON.stringify)', async () => {
+    const registry = [{ id: 'x', name: 'X', description: `a${OSC52}b`, source: 'local' }];
+    const { out, json } = await cli(['list', '--json'], makeFakes({ registry }));
+    expect(json.plugins[0].description).toBe(`a${OSC52}b`);
+    expect(out).not.toContain(ESC);
   });
 });

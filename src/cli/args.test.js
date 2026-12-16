@@ -25,6 +25,18 @@ describe('parseCli', () => {
     expect(parseCli(['--version'])).toEqual({ command: 'version' });
   });
 
+  it('accepts --json next to the global help/version flags', () => {
+    expect(parseCli(['--version', '--json'])).toEqual({ command: 'version' });
+    expect(parseCli(['--json', '-v'])).toEqual({ command: 'version' });
+    expect(parseCli(['--help', '--json', 'install'])).toEqual({ command: 'help', topic: 'install' });
+    expect(parseCli(['--json', '--help'])).toEqual({ command: 'help', topic: null });
+    expect(parseCli(['help', 'sync', '--json'])).toEqual({ command: 'help', topic: 'sync' });
+    expect(wantsJson(['--version', '--json'])).toBe(true);
+    // --json alone, or before a command, is still an error
+    expect(() => parseCli(['--json'])).toThrow(/Unknown option '--json'/);
+    expect(() => parseCli(['--json', 'list'])).toThrow(/Unknown option '--json'/);
+  });
+
   it('parses help [command] and per-command --help/-h', () => {
     expect(parseCli(['help'])).toEqual({ command: 'help', topic: null });
     expect(parseCli(['help', 'sync'])).toEqual({ command: 'help', topic: 'sync' });
