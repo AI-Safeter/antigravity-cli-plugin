@@ -18,23 +18,43 @@ const AG_HOME = process.env.AG_PLUGIN_HOME
 
 const CACHE_SOURCES_DIR = path.join(AG_HOME, 'cache', 'sources');
 
-const SOURCE_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
+// Ids accepted for existing sources (3.3.1 never validated hand-edited ids, so
+// stay lenient: no path separators, no leading dot/dash). New sources created
+// from the UI must use the stricter kebab-case NEW_SOURCE_ID_RE.
+const SOURCE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const NEW_SOURCE_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 
 // Resolve the cache directory of one source. Source ids come from a
 // user-editable JSON file, so refuse anything that could escape the cache root.
 function getCacheDir(sourceId) {
   if (typeof sourceId !== 'string' || !SOURCE_ID_RE.test(sourceId)) {
-    throw new Error(`Invalid source id '${sourceId}': must be lowercase kebab-case.`);
+    throw new Error(`Invalid source id '${sourceId}': use letters, digits, '.', '_' or '-' (no path separators).`);
   }
   return path.join(CACHE_SOURCES_DIR, sourceId);
 }
+
+const GLOBAL_PLUGIN_DIR = path.join(AG_HOME, 'plugins');
+const GLOBAL_SKILLS_DIR = process.env.AG_PLUGIN_SKILLS_DIR
+  ? path.resolve(process.env.AG_PLUGIN_SKILLS_DIR)
+  : path.join(os.homedir(), '.gemini', 'antigravity-cli', 'skills');
+const LOCAL_PLUGIN_DIR = path.join(process.cwd(), '.antigravity', 'plugins');
+const LOCAL_SKILLS_DIR = path.join(process.cwd(), '.agents', 'skills');
+
+// True when the project scope would write into the user scope's directories,
+// e.g. when ag-plugin runs from the home directory (./.antigravity/plugins ==
+// ~/.antigravity/plugins). Callers must not treat the two scopes as distinct then.
+const SCOPES_COLLIDE =
+  path.resolve(LOCAL_PLUGIN_DIR) === path.resolve(GLOBAL_PLUGIN_DIR) ||
+  path.resolve(LOCAL_SKILLS_DIR) === path.resolve(GLOBAL_SKILLS_DIR);
 
 module.exports = {
   PACKAGE_ROOT,
   AG_HOME,
   CACHE_SOURCES_DIR,
   SOURCE_ID_RE,
+  NEW_SOURCE_ID_RE,
   getCacheDir,
+  SCOPES_COLLIDE,
 
   // User-side state
   USER_REGISTRY_PATH: path.join(AG_HOME, 'registry.json'),
@@ -52,10 +72,8 @@ module.exports = {
 
   // Install targets. PLUGIN_DIR is the canonical "installed" marker; SKILLS_DIR
   // is the runtime mirror antigravity-cli reads.
-  GLOBAL_PLUGIN_DIR: path.join(AG_HOME, 'plugins'),
-  GLOBAL_SKILLS_DIR: process.env.AG_PLUGIN_SKILLS_DIR
-    ? path.resolve(process.env.AG_PLUGIN_SKILLS_DIR)
-    : path.join(os.homedir(), '.gemini', 'antigravity-cli', 'skills'),
-  LOCAL_PLUGIN_DIR: path.join(process.cwd(), '.antigravity', 'plugins'),
-  LOCAL_SKILLS_DIR: path.join(process.cwd(), '.agents', 'skills')
+  GLOBAL_PLUGIN_DIR,
+  GLOBAL_SKILLS_DIR,
+  LOCAL_PLUGIN_DIR,
+  LOCAL_SKILLS_DIR
 };

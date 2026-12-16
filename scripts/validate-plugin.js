@@ -9,7 +9,7 @@
 const fs = require('fs');
 const path = require('path');
 const yaml = require('js-yaml');
-const { CACHE_SOURCES_DIR, SOURCE_ID_RE } = require('../src/core/paths');
+const { CACHE_SOURCES_DIR, NEW_SOURCE_ID_RE } = require('../src/core/paths');
 
 const DEFAULT_ROOT = path.join(__dirname, '..');
 const FOLDER_RE = /^[a-z0-9-]+$/;
@@ -264,8 +264,8 @@ function loadSources(root, report) {
     }
     const label = typeof src.id === 'string' ? src.id : `#${i}`;
     let ok = true;
-    if (typeof src.id !== 'string' || !SOURCE_ID_RE.test(src.id)) {
-      report.error(`[sources] Source ${label}: id must match ${SOURCE_ID_RE} (lowercase kebab-case).`);
+    if (typeof src.id !== 'string' || !NEW_SOURCE_ID_RE.test(src.id)) {
+      report.error(`[sources] Source ${label}: id must match ${NEW_SOURCE_ID_RE} (lowercase kebab-case).`);
       ok = false;
     } else if (seen.has(src.id)) {
       report.error(`[sources] Duplicate source id "${src.id}".`);
