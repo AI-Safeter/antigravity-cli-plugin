@@ -12,8 +12,9 @@
 set -euo pipefail
 
 # Keep in sync with "engines.node" in package.json. The CLI loads ESM-only
-# dependencies with require(), which needs Node.js 20.19+ or 22.12+.
-NODE_RANGE_TEXT="20.19+ or 22.12+"
+# dependencies with require(), which needs Node.js 20.19+, 22.13+ or 23.5+
+# (the @inquirer/* packages declare ^22.13.0 / >=23.5.0).
+NODE_RANGE_TEXT="20.19+, 22.13+ or 23.5+"
 
 RUN_TESTS=0
 
@@ -62,8 +63,9 @@ NODE_REST="${NODE_VERSION#*.}"
 NODE_MINOR="${NODE_REST%%.*}"
 
 node_supported() {
-  if [ "$NODE_MAJOR" -ge 23 ]; then return 0; fi
-  if [ "$NODE_MAJOR" -eq 22 ] && [ "$NODE_MINOR" -ge 12 ]; then return 0; fi
+  if [ "$NODE_MAJOR" -ge 24 ]; then return 0; fi
+  if [ "$NODE_MAJOR" -eq 23 ] && [ "$NODE_MINOR" -ge 5 ]; then return 0; fi
+  if [ "$NODE_MAJOR" -eq 22 ] && [ "$NODE_MINOR" -ge 13 ]; then return 0; fi
   if [ "$NODE_MAJOR" -eq 20 ] && [ "$NODE_MINOR" -ge 19 ]; then return 0; fi
   return 1
 }
