@@ -10,7 +10,7 @@
     "id": "antigravity-awesome-skills",
     "name": "Antigravity Awesome Skills",
     "url": "https://github.com/sickn33/antigravity-awesome-skills",
-    "enabled": true,
+    "enabled": false,
     "builtin": true
   },
   {
