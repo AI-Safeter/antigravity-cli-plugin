@@ -1,10 +1,19 @@
-node_modules/
-.DS_Store
-scratch/
-*.log
+# Dependencies (no trailing slash so a symlinked node_modules is ignored too)
+node_modules
 .npm/
-.env
+
+# Build / test artifacts
+coverage/
+*.tgz
+*.log
+
+# Local install targets and state created when running ag-plugin in this checkout
 .antigravity/
 .agents/
 .antigravitycli/
 .gemini/
+
+# Misc
+.DS_Store
+.env
+scratch/

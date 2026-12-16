@@ -1,14 +1,19 @@
 {
   "name": "@beidawuli/antigravity-plugin-manager",
-  "version": "3.3.1",
-  "description": "Antigravity-CLI Plugin. 309 community agent skills aggregated from 13 popular open-source repositories, one-command install.",
+  "version": "3.4.0",
+  "description": "Plugin manager for antigravity-cli: 306 agent skills, 269 from 12 open-source repositories plus 37 bundled, with one-command install.",
   "main": "src/ag-plugin-v2.js",
   "bin": {
     "ag-plugin": "src/ag-plugin-v2.js"
   },
+  "engines": {
+    "node": "^20.19.0 || ^22.13.0 || >=23.5.0"
+  },
   "scripts": {
     "test": "vitest run",
+    "test:watch": "vitest",
     "validate": "node scripts/validate-plugin.js",
+    "ci": "npm test && npm run validate",
     "registry": "node scripts/update-registry.js",
     "new-skill": "node scripts/create-skill.js"
   },
@@ -26,7 +31,9 @@
     "llm-agent",
     "interactive-cli",
     "plugin-manager",
-    "cursorrules"
+    "cursorrules",
+    "skills",
+    "cli"
   ],
   "author": "AI-Safeter",
   "license": "MIT",
@@ -48,15 +55,15 @@
   "files": [
     "src/**/*.js",
     "!src/**/*.test.js",
+    "scripts/**/*.js",
+    "!scripts/**/*.test.js",
     "plugins",
-    "scripts/create-skill.js",
-    "scripts/update-registry.js",
-    "scripts/validate-plugin.js",
     "registry.json",
     "sources.json",
     "curated-skills.json",
     "categories.json",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
     "setup.sh"
   ]

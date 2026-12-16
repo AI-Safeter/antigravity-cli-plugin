@@ -1,98 +1,45 @@
 #!/usr/bin/env node
 
+// ag-plugin entry point.
+//   ag-plugin              -> interactive dashboard (needs a TTY)
+//   ag-plugin <command>    -> scriptable commands, see src/cli/
+
 const chalk = require('chalk');
 const fs = require('fs-extra');
 const path = require('path');
-const os = require('os');
-const { spinner, note, confirm, isCancel } = require('@clack/prompts');
-const { checkbox, select, input } = require('@inquirer/prompts');
-const { generateRegistry, REGISTRY_SCHEMA_VERSION, mergeBuiltinFlags } = require('../scripts/update-registry');
-
-const DEFAULT_REGISTRY_PATH = path.join(__dirname, '../registry.json');
-const USER_REGISTRY_PATH = path.join(os.homedir(), '.antigravity/registry.json');
-const CATEGORIES_PATH = path.join(__dirname, '../categories.json');
-
-function loadCategoriesMeta() {
-  try {
-    const data = require(CATEGORIES_PATH);
-    return (data && Array.isArray(data.categories)) ? data.categories : [];
-  } catch (err) {
-    return [];
-  }
-}
-
 const {
   GLOBAL_PLUGIN_DIR,
   GLOBAL_SKILLS_DIR,
   LOCAL_PLUGIN_DIR,
   LOCAL_SKILLS_DIR,
-  getInstalledPlugins,
-  installPluginsCore,
-  isInquirerCancel,
-  uninstallPlugin,
-  runWithEscape,
-  runGit,
-  CLACK_THEME
-} = require('./utils/installer');
+  LEGACY_MIGRATION_FLAG,
+  LEGACY_GLOBAL_SKILLS_DIR,
+  NEW_SOURCE_ID_RE,
+  SCOPES_COLLIDE
+} = require('./core/paths');
+// Registry entries, installed folder names, source names/URLs and error
+// messages come from upstream repositories or user-editable files: every such
+// string goes through these before it reaches a prompt, note or console line.
+// safe(): one row (lists, messages); safeBlock(): multi-line (note bodies).
+const { sanitizeLine: safe, sanitizeText: safeBlock } = require('./cli/sanitize');
 
-const { interactiveSearchCheckbox } = require('./ui/search-prompt');
+// Interactive-only modules are required on first use so scripted commands
+// (`ag-plugin list --json`, `--version`, ...) start fast and stay side-effect free.
+function lazy(load) {
+  let mod;
+  return () => mod || (mod = load());
+}
+const clack = lazy(() => require('@clack/prompts'));
+const inquirer = lazy(() => require('@inquirer/prompts'));
+const installer = lazy(() => require('./utils/installer'));
+const sourcesStore = lazy(() => require('./core/sources'));
+const registryStore = lazy(() => require('./core/registry'));
+const searchPrompt = lazy(() => require('./ui/search-prompt'));
+const cliCommands = lazy(() => require('./cli/commands'));
+const sourceUrl = lazy(() => require('./core/source-url'));
 
 const V2_CYAN = chalk.hex('#22D3EE');
 const V2_VIOLET = chalk.hex('#8B5CF6');
-
-function extractPlugins(data) {
-  // Accept both new schema { schemaVersion, plugins: [...] } and legacy bare array.
-  if (Array.isArray(data)) return { plugins: data, schemaVersion: 0 };
-  if (data && Array.isArray(data.plugins)) {
-    return { plugins: data.plugins, schemaVersion: data.schemaVersion || 0 };
-  }
-  throw new Error('Registry format is invalid.');
-}
-
-async function readRegistryFile(p) {
-  const data = await fs.readJson(p);
-  return extractPlugins(data);
-}
-
-async function getRegistry() {
-  const rebuildAndRead = async () => {
-    // Try a best-effort sync so users on a schema bump still get the full
-    // remote catalog. If the network is unreachable, fall back to whatever
-    // is already cached and warn — better than silently dropping ~170 entries.
-    try {
-      await generateRegistry({ registryPath: USER_REGISTRY_PATH, autoSync: true, allowEmptyCache: true });
-    } catch (syncErr) {
-      console.warn(chalk.yellow(`Could not refresh remote sources (${syncErr.message}). Continuing with locally-cached sources.`));
-      await generateRegistry({ registryPath: USER_REGISTRY_PATH, allowEmptyCache: true });
-    }
-    return readRegistryFile(USER_REGISTRY_PATH);
-  };
-
-  try {
-    if (await fs.pathExists(USER_REGISTRY_PATH)) {
-      const { plugins, schemaVersion } = await readRegistryFile(USER_REGISTRY_PATH);
-      if (schemaVersion !== REGISTRY_SCHEMA_VERSION) {
-        console.warn(chalk.yellow(`\nRegistry schema is outdated (${schemaVersion} -> ${REGISTRY_SCHEMA_VERSION}). Rebuilding...`));
-        return (await rebuildAndRead()).plugins;
-      }
-      return plugins;
-    }
-
-    if (!(await fs.pathExists(DEFAULT_REGISTRY_PATH))) {
-      return (await rebuildAndRead()).plugins;
-    }
-    const { plugins } = await readRegistryFile(DEFAULT_REGISTRY_PATH);
-    return plugins;
-  } catch (err) {
-    console.warn(chalk.yellow(`\nRegistry is missing or corrupt: ${err.message}. Attempting to rebuild registry...`));
-    try {
-      const { plugins } = await rebuildAndRead();
-      return plugins;
-    } catch (rebuildErr) {
-      throw new Error(`Unable to load registry: ${rebuildErr.message}`);
-    }
-  }
-}
 
 function showHeader() {
   console.clear();
@@ -101,8 +48,193 @@ function showHeader() {
   console.log(`\n${line}\n${title}\n${line}\n`);
 }
 
+function pressEnter(message = 'Press Enter to return') {
+  return inquirer().input({ message }).catch(() => {});
+}
+
+// Checkbox theme with an extra "esc go back" entry in the key help line.
+function checkboxThemeWithEsc() {
+  const { CLACK_THEME } = installer();
+  return {
+    ...CLACK_THEME,
+    style: {
+      ...CLACK_THEME.style,
+      keysHelpTip: (keys) => {
+        const allKeys = [...keys, ['esc', 'go back']];
+        return chalk.dim(
+          allKeys.map(([key, action]) => `${chalk.bold(key)} ${action}`).join(' • ')
+        );
+      }
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers (exported for tests): they build every prompt choice and note
+// body that contains upstream text, sanitized.
+
+function truncateLine(text, max) {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+// Installed state as the dashboard shows it. When project scope would be the
+// user scope (home directory) everything counts as user scope.
+function normalizeInstalledState(state, scopesCollide = SCOPES_COLLIDE) {
+  return cliCommands().normalizeInstalled(state, scopesCollide);
+}
+
+const PROJECT_SCOPE_UNAVAILABLE =
+  'Project scope is unavailable here: in your home directory it would be your user scope.';
+
+// Scope picker choices. `Separator` is inquirer's (injected for tests).
+function scopeChoices(scopesCollide, Separator) {
+  const choices = [{ name: '👤 User Scope (Global - available across all projects)', value: 'user' }];
+  if (scopesCollide) {
+    choices.push(new Separator(chalk.dim(PROJECT_SCOPE_UNAVAILABLE)));
+  } else {
+    choices.push({ name: '📂 Project Scope (Local - available in current workspace only)', value: 'project' });
+  }
+  return choices;
+}
+
+const categoryOf = (plugin) => plugin.category || 'uncategorized';
+
+// Browse menu: "All", then every category that has plugins, in categories.json
+// order (e.g. "Custom Sources" for skills of user-added sources). A category
+// the registry uses but categories.json does not describe is still listed,
+// by its id and after the known ones, as `ag-plugin categories` does.
+function categoryChoices(registry, categoriesMeta) {
+  const counts = {};
+  registry.forEach(p => {
+    const c = categoryOf(p);
+    counts[c] = (counts[c] || 0) + 1;
+  });
+  const known = categoriesMeta.filter(c => c && c.id);
+  const knownIds = new Set(known.map(c => c.id));
+  const unknown = Object.keys(counts).filter(id => !knownIds.has(id)).map(id => ({ id }));
+  return [
+    { name: `🌐 All Categories (${registry.length})`, value: '__all__' },
+    ...known
+      .filter(c => counts[c.id])
+      .sort((a, b) => (a.order || 99) - (b.order || 99))
+      .concat(unknown)
+      .map(c => ({ name: `${safe(c.label || c.id)} (${counts[c.id]})`, value: c.id }))
+  ];
+}
+
+// Plugins of one category choice ('__all__': every plugin).
+function pluginsInCategory(registry, categoryId) {
+  return categoryId === '__all__' ? registry : registry.filter(p => categoryOf(p) === categoryId);
+}
+
+function pluginChoice(p, installedSet) {
+  return {
+    name: `${installedSet.has(p.id) ? chalk.green('● ') : '  '}${safe(p.name || p.id)} (${safe(p.id)})`,
+    value: p.id,
+    description: truncateLine(safe(p.description || ''), 80)
+  };
+}
+
+function displayNameOf(registry, id) {
+  const p = registry.find(item => item.id === id);
+  return safe(p ? (p.name || id) : id);
+}
+
+// One choice per installed (scope, plugin) pair; value is "<scope>:<id>".
+function installedPluginChoices(registry, global, local) {
+  const label = (id) => {
+    const p = registry.find(item => item.id === id);
+    return p ? `${safe(p.name || id)} (${safe(id)})` : safe(id);
+  };
+  return [
+    ...global.map(id => ({ name: `👤 [Global] ${label(id)}`, value: `user:${id}` })),
+    ...local.map(id => ({ name: `📂 [Local] ${label(id)}`, value: `project:${id}` }))
+  ];
+}
+
+// [body, title] pairs for clack notes after an install.
+function installNotes(results) {
+  const notes = [];
+  if (results.success.length > 0) notes.push([results.success.map(safe).join(', '), 'Installed']);
+  if (results.fail.length > 0) notes.push([results.fail.map(safe).join('\n'), 'Errors']);
+  return notes;
+}
+
+// [body, title] pairs for clack notes after "Update all installed plugins".
+function updateNotes(res, registry) {
+  const scopeTag = (scope) => (scope === 'user' ? 'Global' : 'Local');
+  const notes = [];
+  if (res.updated.length > 0) {
+    notes.push([res.updated.map(u => `${displayNameOf(registry, u.id)} (${scopeTag(u.scope)})`).join(', '), 'Updated']);
+  }
+  if (res.skipped.length > 0) {
+    notes.push([res.skipped.map(u => `${safe(u.id)} (${scopeTag(u.scope)})`).join('\n'), 'Skipped (not in registry)']);
+  }
+  if (res.failed.length > 0) {
+    notes.push([res.failed.map(f => safe(f.error || `${f.id}: update failed`)).join('\n'), 'Errors']);
+  }
+  return notes;
+}
+
+function syncFailureNote(failed) {
+  return failed.map(f => `${safe(f.name || f.id)}: ${safe(f.error)}`).join('\n');
+}
+
+// Lines of the "Active Sources" overview in Manage Skill Sources.
+function sourceLines(sources) {
+  return sources.map(src => {
+    const status = src.enabled ? chalk.green('● Enabled') : chalk.gray('○ Disabled');
+    const urlText = src.url === 'local' ? chalk.dim('(Local plugins/)') : chalk.dim(`(${safe(src.url)})`);
+    return ` - ${chalk.cyan(safe(src.name || src.id))} [${safe(src.id)}] : ${status} ${urlText}`;
+  });
+}
+
+function sourceChoiceName(src) {
+  const name = safe(src.name || src.id);
+  const id = safe(src.id);
+  return name === id ? id : `${name} (${id})`;
+}
+
+// Validators of the "Add Custom Git Source" form: the same rules the core
+// applies (NEW_SOURCE_ID_RE, validateSourceUrl), checked before saving.
+function validateNewSourceId(value, sources) {
+  const id = typeof value === 'string' ? value.trim() : '';
+  if (!id) return 'ID is required.';
+  if (!NEW_SOURCE_ID_RE.test(id)) {
+    return 'Use lowercase letters, digits and "-", starting with a letter or digit (e.g. my-skills).';
+  }
+  if (sources.some(s => s && s.id === id)) return 'Source ID already exists.';
+  return true;
+}
+
+function validateNewSourceName(value) {
+  return safe(value) ? true : 'Name is required.';
+}
+
+function validateNewSourceUrl(value) {
+  const reason = sourceUrl().validateSourceUrl(typeof value === 'string' ? value.trim() : value);
+  return reason === null ? true : reason;
+}
+
+// The source record saved for a completed "Add Custom Git Source" form.
+function newSourceRecord({ id, name, url }) {
+  return { id: id.trim(), name: safe(name), url: url.trim(), enabled: true };
+}
+
+// Note shown once a custom source is saved. generateRegistry indexes skills of
+// non-builtin sources under the `custom` category ("Custom Sources").
+function addedSourceNote(record) {
+  return `Added source "${safe(record.name)}". Its skills appear under "Custom Sources" ` +
+    `in Browse after "Sync & Rebuild Registry".`;
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard screens
+
 async function handleInstall(selectedIds, registry) {
   if (selectedIds.length === 0) return;
+  const { spinner, note, confirm, isCancel } = clack();
+  const { runWithEscape, isInquirerCancel, installPluginsCore, CLACK_THEME } = installer();
 
   const confirmed = await confirm({
     message: `Install ${V2_CYAN(selectedIds.length)} plugins?`,
@@ -112,12 +244,9 @@ async function handleInstall(selectedIds, registry) {
 
   let scope;
   try {
-    scope = await runWithEscape(select, {
+    scope = await runWithEscape(inquirer().select, {
       message: 'Select installation scope:',
-      choices: [
-        { name: '👤 User Scope (Global - available across all projects)', value: 'user' },
-        { name: '📂 Project Scope (Local - available in current workspace only)', value: 'project' }
-      ],
+      choices: scopeChoices(SCOPES_COLLIDE, inquirer().Separator),
       theme: CLACK_THEME
     });
   } catch (err) {
@@ -131,44 +260,25 @@ async function handleInstall(selectedIds, registry) {
   const results = await installPluginsCore(selectedIds, registry, scope);
 
   s.stop(`Installed ${results.success.length} plugins, ${results.fail.length} failed.`);
+  for (const [body, title] of installNotes(results)) note(body, title);
 
-  if (results.success.length > 0) {
-    note(results.success.join(', '), 'Installed');
-  }
-  if (results.fail.length > 0) {
-    note(results.fail.join('\n'), 'Errors');
-  }
-
-  await input({ message: 'Press Enter to return' }).catch(() => {});
+  await pressEnter();
 }
 
-
 async function browseAndInstall(registry) {
-  const { all: installed } = await getInstalledPlugins();
+  const { getInstalledPlugins, runWithEscape, isInquirerCancel, CLACK_THEME } = installer();
+  const { all: installed } = normalizeInstalledState(await getInstalledPlugins());
   const installedSet = new Set(installed);
-  const categoriesMeta = loadCategoriesMeta();
+  const categoriesMeta = registryStore().loadCategoriesMeta();
 
   // Step 1: ask which category to browse (or "All").
   let filteredRegistry = registry;
   if (categoriesMeta.length > 0) {
-    // Count plugins per category so we can show "(N)" hints.
-    const counts = {};
-    registry.forEach(p => {
-      const c = p.category || 'uncategorized';
-      counts[c] = (counts[c] || 0) + 1;
-    });
-    const categoryChoices = [
-      { name: `🌐 All Categories (${registry.length})`, value: '__all__' },
-      ...categoriesMeta
-        .filter(c => counts[c.id])
-        .sort((a, b) => (a.order || 99) - (b.order || 99))
-        .map(c => ({ name: `${c.label} (${counts[c.id]})`, value: c.id }))
-    ];
     let categoryChoice;
     try {
-      categoryChoice = await runWithEscape(select, {
+      categoryChoice = await runWithEscape(inquirer().select, {
         message: 'Browse by category:',
-        choices: categoryChoices,
+        choices: categoryChoices(registry, categoriesMeta),
         pageSize: 20,
         theme: CLACK_THEME
       });
@@ -176,9 +286,7 @@ async function browseAndInstall(registry) {
       if (isInquirerCancel(err)) return;
       throw err;
     }
-    if (categoryChoice !== '__all__') {
-      filteredRegistry = registry.filter(p => p.category === categoryChoice);
-    }
+    filteredRegistry = pluginsInCategory(registry, categoryChoice);
   }
 
   // Single checkbox: "Install all" sentinel sits at the top, individual
@@ -192,7 +300,7 @@ async function browseAndInstall(registry) {
 
   let selectedIds;
   try {
-    selectedIds = await runWithEscape(checkbox, {
+    selectedIds = await runWithEscape(inquirer().checkbox, {
       message: `Select plugins (Space: toggle, Enter: install, Esc: back):`,
       choices: [
         {
@@ -200,25 +308,10 @@ async function browseAndInstall(registry) {
           value: SELECT_ALL,
           description: `${notInstalledCount} not yet installed`
         },
-        ...filteredRegistry.map(p => ({
-          name: `${installedSet.has(p.id) ? chalk.green('● ') : '  '}${p.name} (${p.id})`,
-          value: p.id,
-          description: p.description.substring(0, 80)
-        }))
+        ...filteredRegistry.map(p => pluginChoice(p, installedSet))
       ],
       pageSize: 15,
-      theme: {
-        ...CLACK_THEME,
-        style: {
-          ...CLACK_THEME.style,
-          keysHelpTip: (keys) => {
-            const allKeys = [...keys, ['esc', 'go back']];
-            return chalk.dim(
-              allKeys.map(([key, action]) => `${chalk.bold(key)} ${action}`).join(' • ')
-            );
-          }
-        }
-      }
+      theme: checkboxThemeWithEsc()
     });
   } catch (err) {
     if (isInquirerCancel(err)) return;
@@ -236,11 +329,12 @@ async function browseAndInstall(registry) {
 }
 
 async function searchAndInstall(registry) {
-  const { all: installed } = await getInstalledPlugins();
+  const { getInstalledPlugins, isInquirerCancel } = installer();
+  const { all: installed } = normalizeInstalledState(await getInstalledPlugins());
 
   let selectedIds;
   try {
-    selectedIds = await interactiveSearchCheckbox(registry, installed);
+    selectedIds = await searchPrompt().interactiveSearchCheckbox(registry, installed);
   } catch (err) {
     if (isInquirerCancel(err)) {
       return;
@@ -253,62 +347,123 @@ async function searchAndInstall(registry) {
   }
 
   if (selectedIds.length === 0) {
-    note('No plugins selected for installation.', 'Search');
-    await input({ message: 'Press Enter to return' }).catch(() => {});
+    clack().note('No plugins selected for installation.', 'Search');
+    await pressEnter();
     return;
   }
 
   await handleInstall(selectedIds, registry);
 }
 
+function splitScopedValue(value) {
+  const i = value.indexOf(':');
+  return { scope: value.slice(0, i), id: value.slice(i + 1) };
+}
+
+async function uninstallSelected(registry, pluginChoices) {
+  const { spinner, note, confirm, isCancel } = clack();
+  const { runWithEscape, uninstallPlugin } = installer();
+
+  let selectedToUninstall;
+  try {
+    selectedToUninstall = await runWithEscape(inquirer().checkbox, {
+      message: 'Select plugins to uninstall (Space: toggle, Enter: uninstall, Esc: go back):',
+      choices: pluginChoices,
+      pageSize: 15,
+      theme: checkboxThemeWithEsc()
+    });
+  } catch (err) {
+    return;
+  }
+
+  if (!selectedToUninstall || selectedToUninstall.length === 0) return;
+
+  const confirmed = await confirm({
+    message: `Uninstall the ${chalk.red(selectedToUninstall.length)} selected plugins?`
+  });
+  if (!confirmed || isCancel(confirmed)) return;
+
+  const s = spinner();
+  s.start(`Uninstalling ${selectedToUninstall.length} plugins...`);
+  const results = { success: [], fail: [] };
+  for (const item of selectedToUninstall) {
+    const { scope, id } = splitScopedValue(item);
+    const displayName = displayNameOf(registry, id);
+    try {
+      await uninstallPlugin(id, scope);
+      results.success.push(displayName);
+    } catch (err) {
+      results.fail.push(`${displayName}: ${safe(err.message)}`);
+    }
+  }
+  if (results.fail.length === 0) {
+    s.stop(`Uninstalled ${results.success.length} plugins.`);
+    note(results.success.join(', '), 'Uninstalled');
+  } else {
+    s.stop(`Uninstalled ${results.success.length} plugins, ${results.fail.length} failed.`);
+    if (results.success.length > 0) {
+      note(results.success.join(', '), 'Uninstalled');
+    }
+    note(results.fail.join('\n'), 'Errors');
+  }
+  await pressEnter();
+}
+
+// Same logic as `ag-plugin update`: reinstall every installed plugin the
+// registry knows, in each scope it is installed in.
+async function updateAllInstalled(registry, installedState) {
+  const { spinner, note, confirm, isCancel } = clack();
+  const { updateInstalledPlugins, resolveDeps } = cliCommands();
+
+  const total = installedState.global.length + installedState.local.length;
+  const confirmed = await confirm({
+    message: `Reinstall ${V2_CYAN(total)} installed plugins? (sources are fetched only when needed)`
+  });
+  if (!confirmed || isCancel(confirmed)) return;
+
+  const s = spinner();
+  s.start(`Updating ${total} plugins...`);
+  let res;
+  try {
+    res = await updateInstalledPlugins(resolveDeps(), { registry, installed: installedState });
+  } catch (err) {
+    s.stop(`Update failed: ${safe(err.message)}`);
+    await pressEnter();
+    return;
+  }
+  s.stop(`Updated ${res.updated.length} plugins, ${res.failed.length} failed.`);
+  for (const [body, title] of updateNotes(res, registry)) note(body, title);
+  await pressEnter();
+}
+
 async function manageActivePlugins(registry) {
+  const { spinner, note, confirm, isCancel } = clack();
+  const { getInstalledPlugins, runWithEscape, uninstallPlugin, CLACK_THEME } = installer();
+
   while (true) {
-    const { global, local } = await getInstalledPlugins();
+    const installedState = normalizeInstalledState(await getInstalledPlugins());
+    const { global, local } = installedState;
 
     if (global.length === 0 && local.length === 0) {
       note('No plugins currently installed.', 'Installed Plugins');
-      await input({ message: 'Press Enter to return' }).catch(() => {});
+      await pressEnter();
       return;
     }
 
+    const pluginChoices = installedPluginChoices(registry, global, local);
     const choices = [];
 
     // Only show uninstall option if there's more than one plugin installed in total
-    if (global.length + local.length > 1) {
-      choices.push({
-        name: '🗑️ Uninstall Selected Plugins',
-        value: 'selected_uninstall'
-      });
+    if (pluginChoices.length > 1) {
+      choices.push({ name: '🗑️ Uninstall Selected Plugins', value: 'selected_uninstall' });
     }
-
-    // Global choices
-    global.forEach(id => {
-      const p = registry.find(item => item.id === id);
-      const displayName = p ? `${p.name} (${id})` : id;
-      choices.push({
-        name: `👤 [Global] ${displayName}`,
-        value: `user:${id}`
-      });
-    });
-
-    // Local choices
-    local.forEach(id => {
-      const p = registry.find(item => item.id === id);
-      const displayName = p ? `${p.name} (${id})` : id;
-      choices.push({
-        name: `📂 [Local] ${displayName}`,
-        value: `project:${id}`
-      });
-    });
-
-    choices.push({
-      name: '⬅️ Go back to main dashboard',
-      value: 'back'
-    });
+    choices.push({ name: '♻️ Update all installed plugins', value: 'update_all' });
+    choices.push(...pluginChoices);
+    choices.push({ name: '⬅️ Go back to main dashboard', value: 'back' });
 
     let selectedChoice;
     try {
-      selectedChoice = await runWithEscape(select, {
+      selectedChoice = await runWithEscape(inquirer().select, {
         message: 'Installed Plugins (Select a plugin to manage):',
         choices,
         theme: CLACK_THEME
@@ -322,92 +477,22 @@ async function manageActivePlugins(registry) {
     }
 
     if (selectedChoice === 'selected_uninstall') {
-      const selectedChoices = [];
-      global.forEach(id => {
-        const p = registry.find(item => item.id === id);
-        const displayName = p ? `${p.name} (${id})` : id;
-        selectedChoices.push({
-          name: `👤 [Global] ${displayName}`,
-          value: `user:${id}`
-        });
-      });
-      local.forEach(id => {
-        const p = registry.find(item => item.id === id);
-        const displayName = p ? `${p.name} (${id})` : id;
-        selectedChoices.push({
-          name: `📂 [Local] ${displayName}`,
-          value: `project:${id}`
-        });
-      });
-
-      let selectedToUninstall;
-      try {
-        selectedToUninstall = await runWithEscape(checkbox, {
-          message: 'Select plugins to uninstall (Space: toggle, Enter: uninstall, Esc: go back):',
-          choices: selectedChoices,
-          pageSize: 15,
-          theme: {
-            ...CLACK_THEME,
-            style: {
-              ...CLACK_THEME.style,
-              keysHelpTip: (keys) => {
-                const allKeys = [...keys, ['esc', 'go back']];
-                return chalk.dim(
-                  allKeys.map(([key, action]) => `${chalk.bold(key)} ${action}`).join(' • ')
-                );
-              }
-            }
-          }
-        });
-      } catch (err) {
-        continue;
-      }
-
-      if (selectedToUninstall && selectedToUninstall.length > 0) {
-        const confirmed = await confirm({
-          message: `Uninstall the ${chalk.red(selectedToUninstall.length)} selected plugins?`
-        });
-
-        if (confirmed && !isCancel(confirmed)) {
-          const s = spinner();
-          s.start(`Uninstalling ${selectedToUninstall.length} plugins...`);
-          const results = { success: [], fail: [] };
-          for (const item of selectedToUninstall) {
-            const [scope, id] = item.split(':');
-            const p = registry.find(r => r.id === id);
-            const displayName = p ? p.name : id;
-            try {
-              await uninstallPlugin(id, scope);
-              results.success.push(displayName);
-            } catch (err) {
-              results.fail.push(`${displayName}: ${err.message}`);
-            }
-          }
-          if (results.fail.length === 0) {
-            s.stop(`Uninstalled ${results.success.length} plugins.`);
-            note(results.success.join(', '), 'Uninstalled');
-            await input({ message: 'Press Enter to return' }).catch(() => {});
-          } else {
-            s.stop(`Uninstalled ${results.success.length} plugins, ${results.fail.length} failed.`);
-            if (results.success.length > 0) {
-              note(results.success.join(', '), 'Uninstalled');
-            }
-            note(results.fail.join('\n'), 'Errors');
-            await input({ message: 'Press Enter to return' }).catch(() => {});
-          }
-        }
-      }
+      await uninstallSelected(registry, pluginChoices);
       continue;
     }
 
-    const [scope, id] = selectedChoice.split(':');
-    const p = registry.find(item => item.id === id);
-    const displayName = p ? p.name : id;
+    if (selectedChoice === 'update_all') {
+      await updateAllInstalled(registry, installedState);
+      continue;
+    }
+
+    const { scope, id } = splitScopedValue(selectedChoice);
+    const displayName = displayNameOf(registry, id);
     const scopeLabel = scope === 'user' ? 'Global' : 'Local';
 
     let action;
     try {
-      action = await runWithEscape(select, {
+      action = await runWithEscape(inquirer().select, {
         message: `${displayName} (${scopeLabel} Scope)`,
         choices: [
           { name: `🗑️ Uninstall this plugin`, value: 'uninstall' },
@@ -431,72 +516,54 @@ async function manageActivePlugins(registry) {
           await uninstallPlugin(id, scope);
           s.stop(`Uninstalled ${displayName}.`);
         } catch (err) {
-          s.stop(`Failed: ${err.message}`);
-          await input({ message: 'Press Enter to return' }).catch(() => {});
+          s.stop(`Failed: ${safe(err.message)}`);
+          await pressEnter();
         }
       }
     }
   }
 }
 
-// Graceful SIGINT handling
-process.on('SIGINT', () => {
-  process.stdout.write('\x1b[?25h'); // Restore cursor
-  console.log(chalk.gray('\nExiting antigravity-cli Plugin Manager...'));
-  process.exit(0);
-});
+async function syncAndRebuildRegistry(sources) {
+  const { spinner, note } = clack();
+  const { syncAndRebuild, syncProgressMessage, resolveDeps } = cliCommands();
 
-const DEFAULT_SOURCES_PATH = path.join(__dirname, '../sources.json');
-const USER_SOURCES_PATH = path.join(os.homedir(), '.antigravity/sources.json');
-
-async function loadSources() {
-  let shipped = null;
+  const s = spinner();
+  s.start('Syncing skill sources and rebuilding registry...');
   try {
-    if (await fs.pathExists(DEFAULT_SOURCES_PATH)) {
-      shipped = await fs.readJson(DEFAULT_SOURCES_PATH);
+    const res = await syncAndRebuild(resolveDeps(), {
+      sources,
+      onProgress: (event) => s.message(syncProgressMessage(event))
+    });
+    s.stop(`Registry rebuilt successfully! Synced ${res.synced.length} repos, ${res.failed.length} failed.`);
+    if (res.failed.length > 0) {
+      note(syncFailureNote(res.failed), 'Sync Failures');
+    } else {
+      note('All sources synced successfully. The registry is fully updated!', 'Sync Success');
     }
   } catch (err) {
-    // ignore; we'll fall back below
+    s.stop(`Failed to rebuild registry: ${safe(err.message)}`);
   }
 
-  try {
-    if (await fs.pathExists(USER_SOURCES_PATH)) {
-      const userSources = await fs.readJson(USER_SOURCES_PATH);
-      // Stamp builtin=true onto entries an upgrading user has at the legacy shape.
-      // Without this, the "Remove Source" filter would treat shipped registries as removable.
-      return mergeBuiltinFlags(userSources, shipped);
-    }
-    if (shipped) {
-      await fs.ensureDir(path.dirname(USER_SOURCES_PATH));
-      await fs.writeJson(USER_SOURCES_PATH, shipped, { spaces: 2 });
-      return shipped;
-    }
-  } catch (err) {
-    // Ignore error
-  }
-  return [{ id: 'local', name: 'Local Core Plugins', url: 'local', enabled: true, builtin: true }];
-}
-
-async function saveSources(sources) {
-  await fs.ensureDir(path.dirname(USER_SOURCES_PATH));
-  await fs.writeJson(USER_SOURCES_PATH, sources, { spaces: 2 });
+  await pressEnter('Press Enter to continue');
 }
 
 async function manageSources() {
+  const { note, confirm, isCancel } = clack();
+  const { runWithEscape, CLACK_THEME } = installer();
+  const { loadSources, saveSources } = sourcesStore();
+  const { input, select, checkbox } = inquirer();
+
   while (true) {
-    const sources = await loadSources();
-    
+    const sources = await loadSources({ seed: true });
+
     showHeader();
     const titleLine = ` ${V2_CYAN.bold('⚙️  MANAGE SKILL SOURCES')} `;
     const decorationLine = V2_VIOLET('━'.repeat(titleLine.length));
     console.log(`\n${decorationLine}\n${titleLine}\n${decorationLine}\n`);
 
     console.log(chalk.bold('Active Sources:'));
-    sources.forEach(src => {
-      const status = src.enabled ? chalk.green('● Enabled') : chalk.gray('○ Disabled');
-      const urlText = src.url === 'local' ? chalk.dim('(Local plugins/)') : chalk.dim(`(${src.url})`);
-      console.log(` - ${chalk.cyan(src.name)} [${src.id}] : ${status} ${urlText}`);
-    });
+    sourceLines(sources).forEach(line => console.log(line));
     console.log('\n');
 
     let action;
@@ -521,58 +588,7 @@ async function manageSources() {
     }
 
     if (action === 'sync') {
-      const s = spinner();
-      s.start('Syncing skill sources and rebuilding registry...');
-
-      let successCount = 0;
-      let failCount = 0;
-      const fails = [];
-
-      for (const src of sources) {
-        if (!src.enabled || src.id === 'local') continue;
-
-        const targetPath = path.join(os.homedir(), '.antigravity/cache/sources', src.id);
-        s.message(`Syncing ${src.name}...`);
-
-        try {
-          await fs.ensureDir(path.dirname(targetPath));
-          if (await fs.pathExists(targetPath)) {
-            try {
-              runGit(['fetch', '--depth', '1'], { cwd: targetPath });
-              runGit(['reset', '--hard', 'origin/HEAD'], { cwd: targetPath });
-            } catch (pullErr) {
-              await fs.remove(targetPath);
-              runGit(['clone', '--depth', '1', '--', src.url, targetPath]);
-            }
-          } else {
-            runGit(['clone', '--depth', '1', '--', src.url, targetPath]);
-          }
-          successCount++;
-        } catch (err) {
-          failCount++;
-          fails.push(`${src.name}: ${err.message}`);
-        }
-      }
-
-      s.message('Compiling unified registry...');
-      try {
-        await generateRegistry({
-          registryPath: USER_REGISTRY_PATH,
-          sources,
-          allowEmptyCache: true
-        });
-        
-        s.stop(`Registry rebuilt successfully! Synced ${successCount} repos, ${failCount} failed.`);
-        if (fails.length > 0) {
-          note(fails.join('\n'), 'Sync Failures');
-        } else {
-          note('All sources synced successfully. The registry is fully updated!', 'Sync Success');
-        }
-      } catch (err) {
-        s.stop(`Failed to rebuild registry: ${err.message}`);
-      }
-
-      await input({ message: 'Press Enter to continue' }).catch(() => {});
+      await syncAndRebuildRegistry(sources);
     }
 
     if (action === 'toggle') {
@@ -581,9 +597,9 @@ async function manageSources() {
         selectedIds = await runWithEscape(checkbox, {
           message: 'Select sources to enable:',
           choices: sources.map(src => ({
-            name: src.name,
+            name: sourceChoiceName(src),
             value: src.id,
-            checked: src.enabled
+            checked: Boolean(src.enabled)
           })),
           theme: CLACK_THEME
         });
@@ -597,7 +613,7 @@ async function manageSources() {
         });
         await saveSources(sources);
         note('Source settings updated.', 'Sources');
-        await input({ message: 'Press Enter to continue' }).catch(() => {});
+        await pressEnter('Press Enter to continue');
       }
     }
 
@@ -606,44 +622,34 @@ async function manageSources() {
       try {
         id = await runWithEscape(input, {
           message: 'Enter unique source ID (kebab-case):',
-          validate: (val) => {
-            if (!val) return 'ID is required.';
-            if (!/^[a-z0-9-]+$/.test(val)) return 'Must be lowercase kebab-case.';
-            if (sources.some(s => s.id === val)) return 'Source ID already exists.';
-            return true;
-          }
+          validate: (val) => validateNewSourceId(val, sources)
         });
 
         name = await runWithEscape(input, {
           message: 'Enter human-readable source name:',
-          validate: (val) => (val ? true : 'Name is required.')
+          validate: validateNewSourceName
         });
 
         url = await runWithEscape(input, {
           message: 'Enter Git repository URL:',
-          validate: (val) => {
-            if (!val) return 'URL is required.';
-            if (!val.startsWith('http://') && !val.startsWith('https://') && !val.startsWith('git@') && !val.startsWith('git+https://')) {
-              return 'Must be a valid HTTP/HTTPS or SSH git URL.';
-            }
-            return true;
-          }
+          validate: validateNewSourceUrl
         });
       } catch (err) {
         continue;
       }
 
-      sources.push({ id, name, url, enabled: true });
+      const record = newSourceRecord({ id, name, url });
+      sources.push(record);
       await saveSources(sources);
-      note(`Added source "${name}". Run 'Sync & Rebuild Registry' to index it.`, 'Sources');
-      await input({ message: 'Press Enter to continue' }).catch(() => {});
+      note(addedSourceNote(record), 'Sources');
+      await pressEnter('Press Enter to continue');
     }
 
     if (action === 'remove') {
       const customSources = sources.filter(s => !s.builtin && s.id !== 'local');
       if (customSources.length === 0) {
         note('No custom sources available to remove.', 'Sources');
-        await input({ message: 'Press Enter to continue' }).catch(() => {});
+        await pressEnter('Press Enter to continue');
         continue;
       }
 
@@ -652,7 +658,7 @@ async function manageSources() {
         selectedId = await runWithEscape(select, {
           message: 'Select custom source to remove:',
           choices: [
-            ...customSources.map(s => ({ name: s.name, value: s.id })),
+            ...customSources.map(s => ({ name: sourceChoiceName(s), value: s.id })),
             { name: '⬅️ Go back', value: 'back' }
           ],
           theme: CLACK_THEME
@@ -663,17 +669,39 @@ async function manageSources() {
 
       if (selectedId && selectedId !== 'back') {
         const confirmed = await confirm({
-          message: `Are you sure you want to remove the source "${selectedId}"? This will not delete its local cache.`
+          message: `Are you sure you want to remove the source "${safe(selectedId)}"? This will not delete its local cache.`
         });
         if (confirmed && !isCancel(confirmed)) {
           const updatedSources = sources.filter(s => s.id !== selectedId);
           await saveSources(updatedSources);
-          note(`Removed source "${selectedId}".`, 'Sources');
-          await input({ message: 'Press Enter to continue' }).catch(() => {});
+          note(`Removed source "${safe(selectedId)}".`, 'Sources');
+          await pressEnter('Press Enter to continue');
         }
       }
     }
   }
+}
+
+// One-shot migration from the pre-v2 global skills path. Mirror to both
+// GLOBAL_SKILLS_DIR (runtime path) and GLOBAL_PLUGIN_DIR (canonical
+// "installed" marker - getInstalledPlugins reads this one) so migrated
+// skills remain manageable from the UI.
+async function migrateLegacySkills() {
+  if (await fs.pathExists(LEGACY_MIGRATION_FLAG)) return;
+  if (await fs.pathExists(LEGACY_GLOBAL_SKILLS_DIR)) {
+    const skills = await fs.readdir(LEGACY_GLOBAL_SKILLS_DIR);
+    for (const skill of skills) {
+      const oldPath = path.join(LEGACY_GLOBAL_SKILLS_DIR, skill);
+      for (const dest of [GLOBAL_SKILLS_DIR, GLOBAL_PLUGIN_DIR]) {
+        const newPath = path.join(dest, skill);
+        if (!(await fs.pathExists(newPath))) {
+          await fs.copy(oldPath, newPath);
+        }
+      }
+    }
+  }
+  await fs.ensureDir(path.dirname(LEGACY_MIGRATION_FLAG));
+  await fs.writeFile(LEGACY_MIGRATION_FLAG, new Date().toISOString());
 }
 
 async function mainDashboard() {
@@ -681,41 +709,25 @@ async function mainDashboard() {
   try {
     await fs.ensureDir(GLOBAL_PLUGIN_DIR);
     await fs.ensureDir(GLOBAL_SKILLS_DIR);
-    await fs.ensureDir(LOCAL_PLUGIN_DIR);
-    await fs.ensureDir(LOCAL_SKILLS_DIR);
-
-    // One-shot migration from the pre-v2 global skills path. Mirror to both
-    // GLOBAL_SKILLS_DIR (runtime path) and GLOBAL_PLUGIN_DIR (canonical
-    // "installed" marker — getInstalledPlugins reads this one) so migrated
-    // skills remain manageable from the UI.
-    const migrationFlag = path.join(os.homedir(), '.antigravity/.legacy-skills-migrated');
-    if (!(await fs.pathExists(migrationFlag))) {
-      const oldGlobalSkillsDir = path.join(os.homedir(), '.gemini/antigravity/skills');
-      if (await fs.pathExists(oldGlobalSkillsDir)) {
-        const skills = await fs.readdir(oldGlobalSkillsDir);
-        for (const skill of skills) {
-          const oldPath = path.join(oldGlobalSkillsDir, skill);
-          for (const dest of [GLOBAL_SKILLS_DIR, GLOBAL_PLUGIN_DIR]) {
-            const newPath = path.join(dest, skill);
-            if (!(await fs.pathExists(newPath))) {
-              await fs.copy(oldPath, newPath);
-            }
-          }
-        }
-      }
-      await fs.ensureDir(path.dirname(migrationFlag));
-      await fs.writeFile(migrationFlag, new Date().toISOString());
+    // In the home directory the project folders are the user scope's (or a
+    // stray ~/.agents/skills): do not create them.
+    if (!SCOPES_COLLIDE) {
+      await fs.ensureDir(LOCAL_PLUGIN_DIR);
+      await fs.ensureDir(LOCAL_SKILLS_DIR);
     }
+    await migrateLegacySkills();
   } catch (err) {
-    console.warn(chalk.yellow(`\nWarning: Cannot access target directories or migrate old skills.\nGlobal: ${GLOBAL_PLUGIN_DIR}\nLocal: ${LOCAL_PLUGIN_DIR}\nReason: ${err.message}\n`));
+    console.warn(chalk.yellow(`\nWarning: Cannot access target directories or migrate old skills.\nGlobal: ${GLOBAL_PLUGIN_DIR}\nLocal: ${LOCAL_PLUGIN_DIR}\nReason: ${safe(err.message)}\n`));
   }
+
+  const { runWithEscape, isInquirerCancel, CLACK_THEME } = installer();
 
   while (true) {
     try {
-      const registry = await getRegistry();
+      const registry = await registryStore().getRegistry();
       showHeader();
-      
-      const choice = await runWithEscape(select, {
+
+      const choice = await runWithEscape(inquirer().select, {
         message: 'antigravity-cli Ecosystem',
         choices: [
           { name: '📦 Browse & Install Selected', value: 'browse', description: `Explore all ${registry.length} plugins` },
@@ -740,13 +752,83 @@ async function mainDashboard() {
         console.log(chalk.gray('\nExiting antigravity-cli Plugin Manager...'));
         process.exit(0);
       }
-      console.error(chalk.red('\nError:'), err.message);
-      await input({ message: 'Press Enter to return' }).catch(() => {});
+      console.error(chalk.red('\nError:'), safeBlock(err.message));
+      await pressEnter();
     }
   }
 }
 
-mainDashboard().catch(err => {
-  console.error(chalk.red('\nFatal Error:'), err.message);
-  process.exit(1);
-});
+// Graceful SIGINT handling (interactive dashboard only).
+function installSigintHandler() {
+  process.on('SIGINT', () => {
+    process.stdout.write('\x1b[?25h'); // Restore cursor
+    console.log(chalk.gray('\nExiting antigravity-cli Plugin Manager...'));
+    process.exit(0);
+  });
+}
+
+// Resolves to the process exit code. io overrides streams/env (tests).
+async function main(argv = process.argv.slice(2), io = {}) {
+  const {
+    stdin = process.stdin,
+    stdout = process.stdout,
+    stderr = process.stderr,
+    env = process.env
+  } = io;
+
+  if (env.NO_COLOR) chalk.level = 0;
+
+  if (argv.length === 0) {
+    // Without a terminal the dashboard would hang waiting for keypresses.
+    if (!stdin.isTTY || !stdout.isTTY) {
+      const { formatGlobalHelp, readVersion } = require('./cli');
+      stderr.write(`${formatGlobalHelp({ version: readVersion() })}\n\n` +
+        `No command given and no interactive terminal detected. Run a command, e.g. 'ag-plugin list'.\n`);
+      return 2;
+    }
+    installSigintHandler();
+    await mainDashboard();
+    return 0;
+  }
+
+  return require('./cli').run(argv, { stdout, stderr, env, deps: io.deps });
+}
+
+if (require.main === module) {
+  // `ag-plugin list | head` closes the pipe early; that is not an error.
+  process.stdout.on('error', (err) => {
+    if (err && err.code === 'EPIPE') process.exit(process.exitCode || 0);
+    throw err;
+  });
+  main().then(
+    (code) => { process.exitCode = code; },
+    (err) => {
+      console.error(chalk.red('\nFatal Error:'), safeBlock(err && err.message));
+      process.exit(1);
+    }
+  );
+}
+
+module.exports = {
+  main,
+  // Dashboard screens and helpers, exported for tests.
+  screens: { handleInstall, browseAndInstall, manageActivePlugins, manageSources },
+  scopeChoices,
+  categoryChoices,
+  pluginChoice,
+  installedPluginChoices,
+  displayNameOf,
+  installNotes,
+  updateNotes,
+  syncFailureNote,
+  sourceLines,
+  sourceChoiceName,
+  validateNewSourceId,
+  validateNewSourceName,
+  validateNewSourceUrl,
+  newSourceRecord,
+  addedSourceNote,
+  pluginsInCategory,
+  normalizeInstalledState,
+  PROJECT_SCOPE_UNAVAILABLE
+};
