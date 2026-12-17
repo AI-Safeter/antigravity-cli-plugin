@@ -314,14 +314,22 @@ function detailActions({ isInstalled, isSelected, selectedCount, termWidth }) {
   return choices;
 }
 
+// The action picker's last line (@inquirer/select's key help).
+const PICKER_HELP_LINE = '↑↓ navigate • ⏎ select';
+
 // Rows the action picker (@inquirer/select) takes on a `termWidth`-wide
 // terminal: message line, one line per choice, a blank line and the key help
-// line, each wrapped to the width.
+// line, each wrapped to the width. Never fewer than it really takes (a few
+// more on very narrow terminals, where the wrapping differs slightly).
 function pickerRows(choices, termWidth) {
   const width = termWidth > 0 ? Math.floor(termWidth) : 80;
   const rowsOf = (text) => Math.max(wrapText(text, width).length, Math.ceil(stringWidth(text) / width));
-  let rows = rowsOf(`◆  ${ACTION_MESSAGE}`) + 1 + rowsOf('↑↓ navigate • ⏎ select');
+  let rows = rowsOf(`◆  ${ACTION_MESSAGE}`) + 1 + rowsOf(PICKER_HELP_LINE);
   for (const c of choices) rows += rowsOf(`❯  ${c.name}`);
+  // @inquirer/core's screen manager adds a blank line under the last line
+  // when that line's length (UTF-16 units, before wrapping) is a multiple of
+  // the width, so the cursor does not sit in the last column (22 or 11 cols).
+  if (PICKER_HELP_LINE.length % width === 0) rows += 1;
   return rows;
 }
 

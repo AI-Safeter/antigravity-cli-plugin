@@ -83,9 +83,15 @@ describe('createSearcher on the bundled registry', () => {
     ['rust', 'rust-pro', 2],
     ['kubernetes', 'terminalskills-skills--skills--kubernetes-helm', 2],
     ['pdf', 'claude-skills-official--skills--pdf', 1],
-    ['sql', 'postgresql', 3]
+    ['sql', 'postgresql', 3],
+    // Two letters typed of a name: names starting with them come before
+    // descriptions that use them as a word ("do", "re", "an").
+    ['do', 'awesome-cursorrules--docker', 1],
+    ['re', '--redis', 1],
+    ['an', 'angular', 1],
+    ['we', '--webpack', 1]
   ])('%s ranks %s in the top %i', (query, id, n) => {
-    expect(ids(query, n)).toContain(id);
+    expect(ids(query, n).some((found) => found === id || (id.startsWith('--') && found.endsWith(id)))).toBe(true);
   });
 
   // [query, part of an id, n]: plugins that only match by accident stay out
@@ -277,10 +283,14 @@ describe('createSearcher on fixtures', () => {
       { id: 'django', name: 'django', description: 'Web framework' },
       { id: 'google', name: 'google-apis', description: 'Google services' },
       { id: 'services', name: 'services', description: 'Small services in Go' },
-      { id: 'golang', name: 'golang', description: 'Tooling for the language' }
+      { id: 'golang', name: 'golang', description: 'Tooling for the language' },
+      { id: 'go-kit', name: 'go-kit', description: 'Microservices toolkit' },
+      { id: 'cloud-gopher', name: 'cloud-gopher', description: 'Deploys things' }
     ];
     const s = createSearcher(registry, { categoryLabels: LABELS });
-    expect(s.search('go').map((p) => p.id)).toEqual(['services', 'golang', 'google']);
+    // A whole name word, then names starting with the letters (being typed),
+    // then the whole word in a description, then a later name word start.
+    expect(s.search('go').map((p) => p.id)).toEqual(['go-kit', 'golang', 'google', 'services', 'cloud-gopher']);
     expect(s.search('ng')).toEqual([]);
   });
 

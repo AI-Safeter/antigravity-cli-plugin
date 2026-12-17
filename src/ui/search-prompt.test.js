@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 const os = require('os');
 const path = require('path');
 const { EventEmitter } = require('events');
+const { PassThrough, Writable } = require('stream');
 const {
   interactiveSearchCheckbox,
   computeWindow,
@@ -344,6 +345,42 @@ describe('buildDetailLines', () => {
     expect(short.map((c) => c.name)).toEqual(['○ Deselect', '📥 Install now', '📥 Install 12 selected', '⬅️ Back']);
     expect(pickerRows(short, 30)).toBe(7);
     expect(pickerRows(short, 16)).toBeGreaterThan(7);
+  });
+
+  it('counts at least the rows the real action picker renders, at every width', async () => {
+    const { select } = require('@inquirer/prompts');
+    const { CLACK_THEME } = require('../utils/installer');
+    // Height of the first frame @inquirer/select writes on a `columns`-wide
+    // terminal (cursor movements stripped; a trailing newline is a blank row).
+    const renderedRows = async (choices, columns) => {
+      const chunks = [];
+      const output = new Writable({ write(chunk, enc, cb) { chunks.push(String(chunk)); cb(); } });
+      Object.assign(output, { columns, rows: 60, isTTY: true });
+      const controller = new AbortController();
+      const done = select({ message: 'Select action:', choices, theme: CLACK_THEME },
+        { input: new PassThrough(), output, signal: controller.signal }).catch(() => {});
+      for (let i = 0; i < 20 && !chunks.some((c) => stripAnsi(c).includes('Select')); i++) {
+        await new Promise((r) => setImmediate(r));
+      }
+      controller.abort();
+      await done;
+      const frame = chunks.find((c) => stripAnsi(c).includes('Select'));
+      return stripAnsi(frame).split('\n').length;
+    };
+    const states = [
+      { isInstalled: false, isSelected: false, selectedCount: 0 },
+      { isInstalled: false, isSelected: true, selectedCount: 12 },
+      { isInstalled: true, isSelected: false, selectedCount: 1 }
+    ];
+    for (let columns = 8; columns <= 80; columns++) {
+      for (const state of states) {
+        const choices = detailActions({ ...state, termWidth: columns });
+        const rendered = await renderedRows(choices, columns);
+        const counted = pickerRows(choices, columns);
+        expect(counted, `${columns} cols`).toBeGreaterThanOrEqual(rendered);
+        if (columns >= 25) expect(counted, `${columns} cols`).toBe(rendered);
+      }
+    }
   });
 
   it('caps a long description the same way and keeps the sync hint', () => {

@@ -22,7 +22,9 @@
 // words ("hooks" in "webhooks" for "react hooks"); inside a description word
 // it never counts at all ("rust" in "trust"). Either only adds to the score.
 // Words of one or two letters ("go", "ts") match at word starts only, whole
-// words first. In CJK text any position starts a word.
+// words first; a name that starts with them comes right after names that
+// contain them as a whole word ("do" -> "docker" before descriptions saying
+// "do"). In CJK text any position starts a word.
 //
 // Inside a tier, plugins are ordered by match quality (FIELD_SCORES): name or
 // leaf beats description, which beats category, which beats the id; a whole
@@ -137,8 +139,11 @@ const FIELD_LEVELS = {
   id: [TRACE, TRACE, WEAK, STRONG]
 };
 const START_BONUS = 1;
-// Short words: "go" starting "golang" stays below a whole "Go" anywhere.
-const SHORT_START_BONUS = 0.25;
+// Short words: a name or leaf that starts with the word ("do" -> "docker",
+// "re" -> "redis": the name being typed) ranks above the word as a whole
+// word in a description (4), but below the word as a whole name word (9).
+// Word starts later in the name ("co" in "doc-coauthoring") get no bonus.
+const SHORT_START_BONUS = 1;
 const OTHER_FIELDS = ['desc', 'category', 'id'];
 const MAX_OTHER_FIELD_SCORE = Math.max(...OTHER_FIELDS.map((f) => FIELD_SCORES[f][WHOLE_WORD - 1]));
 const STEM_SCORES = { title: 6.5, desc: 2.5, category: 2, id: 1.25 };
