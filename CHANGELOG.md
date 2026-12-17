@@ -104,7 +104,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   then skills that match every query word, then, for multi-word queries,
   skills that match some of the words. A query word counts when it matches at
   the start of a word, or as a word stem or a corrected typo; one- and
-  two-letter words only match at the start of a word. Within a tier, name
+  two-letter words only match at the start of a word, and names that start
+  with them (`do` for docker) rank right after names that contain them as a
+  whole word. Within a tier, name
   matches rank above description and category matches. Korean queries typed
   without spaces match names written with spaces. `ag-plugin search` and the
   search screen share one ranking.
